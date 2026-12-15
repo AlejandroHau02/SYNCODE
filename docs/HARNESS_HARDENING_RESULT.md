@@ -212,6 +212,32 @@ Un revisor de solo lectura buscó otras entradas de la misma clase en todos los 
 | `.gitignore` *skip-worktree* | `test_skip_worktree_rule_staged_but_missing_on_disk_is_untrusted` |
 | RV-01 | Script de reproducción: gate `stale`; `SuppressionProvenanceTests` |
 
+### Validación
+
+| Comprobación | Resultado |
+| --- | --- |
+| Reproducciones antes/después (RV-01, RV-02 ×2, `python.syntax`) | Fallan sobre `2e707b1` y quedan corregidas |
+| Controles de mutación (`GIT_NO_REPLACE_OBJECTS`, `GIT_NO_LAZY_FETCH`, relectura de propiedad bajo el bloqueo) | Al quitar cada protección, su prueba falla |
+| Scripts originales de HD-01/HD-02 sobre el código final | `incomplete`, gate `stale` |
+| L1 local (`harness lock --check`, `verify --no-commands --no-record`) | Lock vigente; validadores integrados correctos; `incomplete` solo por comandos `blocked` (esperado) |
+| Suite local (Windows 11, Python 3.12) | 487 pruebas OK, 11 omitidas (enlaces simbólicos y pruebas POSIX) |
+| CI sobre `87a14d32032345180a365d2c4b1f1f794616880b` (push y pull_request) | Ubuntu: 487 OK, 9 omitidas (incluye las pruebas POSIX nuevas), self-hosting `accepted`. Windows: 487 OK, 3 omitidas, self-hosting `accepted`. Desktop (Tauri + Python embebido): correcto |
+| Commit posterior (solo este documento) | Su propia CI se indica en el PR |
+
+No se debilitó ninguna prueba. Dos pruebas se adaptaron al nuevo diseño:
+
+- `test_head_is_informative_not_part_of_validity` afirmaba el diseño inseguro. Se sustituyó por `test_head_is_bound_and_a_new_commit_needs_reverification`.
+- La prueba de retención de salida mide ahora en `os.read`, que es el nuevo punto de lectura. Sus aserciones no cambian.
+
+### Veredicto
+
+No queda ningún P0 ni P1 confirmado. **GO condicionado** para la fusión, con estas condiciones:
+
+1. Una revalidación independiente de este cierre (recomendada: el veredicto NO-GO anterior lo emitió un revisor externo).
+2. La E2E nativa de los hooks con perfiles autenticados por su propietario, que sigue pendiente.
+
+La decisión de fusión corresponde al propietario.
+
 ### Riesgos residuales
 
 | Riesgo | Clase |
