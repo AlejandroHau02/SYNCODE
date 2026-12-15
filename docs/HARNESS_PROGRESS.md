@@ -28,15 +28,20 @@ Transformar SYNCODE en una infraestructura local-first de Harness Engineering (S
 | Revisión independiente y correcciones | Completado | `61c7c8a` | 2 revisores de solo lectura; 1 crítico, 3 altos y varios medios corregidos con pruebas adversariales (`tests/test_harness_security.py`) |
 | PR | Borrador abierto (#22, sin fusionar) | | CI sobre `61c7c8a`: ver el PR |
 | Auditoría de hardening (Codex) | Recibida | `58f4893` | [HARNESS_HARDENING_AUDIT.md](HARNESS_HARDENING_AUDIT.md): GO condicionado (arquitectura), NO-GO (fusión) |
-| H-A Inventario e identidad (HD-01, HD-02, HD-10) | En curso | | Inicio sobre `58f4893` |
+| H-A Inventario e identidad (HD-01, HD-02, HD-10) | Completado | `ec5afb5` | P1 reproducidos antes/después; `tests/test_harness_integrity.py` |
+| H-B Procesos, salida y aprobaciones (HD-03, HD-04, HD-05) | Completado | `65d4468` | `tests/test_harness_process.py`, `ApprovalIdentityTests` |
+| H-C Respaldos y ciclo de vida (HD-07, HD-08) | Completado | `012580e` | `tests/test_harness_lifecycle.py` |
+| H-D Global Harness y contratos (HD-06, HD-09, HD-10, HD-11) | Completado (E2E nativa de agentes pendiente) | `4fce50d`, `2b9a32d` | `tests/test_harness_global.py`; matriz de 7 fixtures |
+| Revisión independiente de la remediación | Completado | `4b1879b` | 8 hallazgos reproducidos y corregidos con regresión |
+| Resultado de la remediación | Completado | ver PR | [HARNESS_HARDENING_RESULT.md](HARNESS_HARDENING_RESULT.md) |
 
 ## Métricas medidas (Windows 11, Python 3.12, 2026-12-15)
 
 | Métrica | Valor | Método |
 | --- | --- | --- |
-| Pruebas | 389 OK, 9 omitidas (línea base 285 OK, 7 omitidas) | `python -m unittest discover -s tests` |
+| Pruebas | 462 OK, 9 omitidas tras el endurecimiento (389 en `61c7c8a`; línea base 285 OK, 7 omitidas) | `python -m unittest discover -s tests` |
 | Duración de la suite | 90–109 s | 5 ejecuciones completas |
-| `verify --no-commands` sobre SYNCODE (validadores integrados) | 1,6–1,9 s | 3 ejecuciones |
+| `verify --no-commands` sobre SYNCODE (validadores integrados) | 3,0 s tras el endurecimiento (1,6–1,9 s antes; relectura de la vista completa) | 3 ejecuciones |
 | Self-hosting completo (incluye la suite como comando) | `accepted` y gate `accepted` en `61c7c8a`; comando de pruebas 105,91 s | `syncode verify --project .` con home temporal |
 | `gate` | 0,9 s | 1 ejecución |
 | Determinismo de `resolve` | JSON idéntico byte a byte en 2 ejecuciones | `sha256sum` |
@@ -59,4 +64,4 @@ Ninguna bloqueante. Para el propietario: licencia; si se versiona `.codex/hooks.
 
 ## Próxima acción
 
-La auditoría independiente de hardening sobre `e53cacfa` concluyó **GO condicionado** para la arquitectura y **NO-GO** para fusionar el PR #22. Los resultados y sus límites están en [HARNESS_HARDENING_AUDIT.md](HARNESS_HARDENING_AUDIT.md). El [mandato de remediación](HARNESS_HARDENING_PLAN.md) fija las condiciones para reconsiderar la fusión.
+La remediación de la auditoría de hardening está completa: [HARNESS_HARDENING_RESULT.md](HARNESS_HARDENING_RESULT.md) (veredicto **GO condicionado**). Siguen pendientes la ejecución nativa de los hooks endurecidos con un perfil autenticado por el propietario ([procedimiento](HARNESS_AGENTS.md#pendiente-y-procedimiento-manual)), la revalidación de Codex y la decisión de fusión del propietario. El PR #22 sigue en borrador.
