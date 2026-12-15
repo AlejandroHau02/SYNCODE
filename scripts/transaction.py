@@ -617,13 +617,15 @@ def apply_transaction(changes, home: Path, verify_change, write_change, ensure_s
 
 def apply_planned_transaction(plan, home: Path, verify_change, write_change, ensure_safe,
                               report: TransactionReport | None = None,
-                              scope: "Scope | None" = None):
+                              scope: "Scope | None" = None, after_commit=None):
     """Build and apply a batch under ONE acquisition of the exclusive home lock.
 
     ``plan()`` runs while the lock is held and after the pending-transaction
     check, before the workspace is created or any destination is touched; it
     returns the changes to apply or raises to reject (e.g. a stale bound plan).
     The lock is not re-entrant, so callers must not take it themselves.
+    ``after_commit(changes)`` runs under the same lock once the batch is
+    committed (or when it was empty); its failures leave the batch committed.
     Returns the changes that were applied (possibly empty).
     """
     report = report if report is not None else TransactionReport()
@@ -645,6 +647,8 @@ def apply_planned_transaction(plan, home: Path, verify_change, write_change, ens
         if changes:
             _apply_transaction_locked(changes, home, verify_change, write_change,
                                       ensure_safe, report, scope)
+        if after_commit is not None:
+            after_commit(changes)
         return changes
 
 

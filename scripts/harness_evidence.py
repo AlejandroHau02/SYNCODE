@@ -39,7 +39,12 @@ MAX_STATE_BYTES = 1024 * 1024
 MAX_EVIDENCE_BYTES = 4 * 1024 * 1024
 # Version 2 binds the inventory policy, the honoured exclusion rules and the
 # consistency of the validated view; version 1 records cannot prove them.
-EVIDENCE_SCHEMA = 2
+EVIDENCE_SCHEMA = 3
+BINDING_LABELS = {"syncodeVersion": "SYNCODE version", "configDigest": "project configuration",
+                  "registryLock": "harness registry", "harnesses": "applied harnesses",
+                  "inventory": "inventory policy, exclusion rules, coverage or commit (HEAD)",
+                  "runtime": "Python interpreter of the validators",
+                  "commandsDigest": "project commands or the executables they resolve to"}
 
 
 def _canonical(value) -> bytes:
@@ -102,11 +107,13 @@ def resolved_commands(commands, root: Path) -> list[dict]:
     return out
 
 
-def commands_digest(commands, root: Path) -> str | None:
+def commands_digest(commands, root: Path, resolved: list[dict] | None = None) -> str | None:
+    """Identity of the commands as they would run: approved, bound into
+    evidence and executed from one resolution (``resolved``) when given."""
     if not commands:
         return None
-    return hashlib.sha256(_canonical({"v": TRUST_ALGORITHM,
-                                      "commands": resolved_commands(commands, root)})).hexdigest()
+    resolved = resolved if resolved is not None else resolved_commands(commands, root)
+    return hashlib.sha256(_canonical({"v": TRUST_ALGORITHM, "commands": resolved})).hexdigest()
 
 
 @contextmanager
@@ -145,9 +152,9 @@ def _load_trust(home: Path) -> dict:
     return data
 
 
-def trust_status(home: Path, root: Path, commands) -> dict:
+def trust_status(home: Path, root: Path, commands, resolved: list[dict] | None = None) -> dict:
     """Approval state; a store that cannot be read is ``error`` (commands stay blocked)."""
-    digest = commands_digest(commands, root)
+    digest = commands_digest(commands, root, resolved)
     if digest is None:
         return {"state": "none", "commandsDigest": None}
     try:
@@ -251,7 +258,7 @@ def read_evidence(home: Path, root: Path) -> tuple[dict | None, str | None]:
     except (UnicodeError, ValueError, RecursionError):
         return None, "evidence is not valid JSON (corrupt or truncated)"
     if (not isinstance(document, dict) or document.get("kind") != "harness-evidence"
-            or document.get("schemaVersion") not in (1, EVIDENCE_SCHEMA)
+            or document.get("schemaVersion") not in (1, 2, EVIDENCE_SCHEMA)
             or not isinstance(document.get("mac"), str)
             or not isinstance(document.get("binding"), dict)
             or not isinstance(document.get("acceptance"), dict)):
@@ -288,20 +295,21 @@ def gate(home: Path, current_binding: dict) -> dict:
     if document.get("schemaVersion") != EVIDENCE_SCHEMA:
         return {"verdict": "stale", "recorded": document["acceptance"],
                 "reasons": ["evidence was recorded by an earlier SYNCODE format that does not bind "
-                            "the inventory rules and the validated view; run verify again"]}
+                            "every input of its results (commit, rules, view, interpreter, "
+                            "commands); run verify again"]}
     expected = current_binding["binding"]
     reasons = []
-    labels = {"syncodeVersion": "SYNCODE version", "configDigest": "project configuration",
-              "registryLock": "harness registry", "harnesses": "applied harnesses",
-              "inventory": "inventory policy, exclusion rules or coverage"}
-    for key, label in labels.items():
+    # Every bound input is compared, including any added later: evidence stays
+    # current only while all the conditions it was obtained under still hold.
+    for key in sorted((set(recorded) | set(expected)) - {"project", "content"}):
         if recorded.get(key) != expected.get(key):
-            reasons.append(f"{label} changed since verification")
+            reasons.append(f"{BINDING_LABELS.get(key, key)} changed since verification")
     content = recorded.get("content") or {}
     if content.get("consistent") is not True:
         reasons.append("the recorded verification saw the project change while it ran; it "
                        "describes no single state")
-    if content.get("digest") != expected["content"]["digest"]:
+    if ({k: v for k, v in content.items() if k != "consistent"}
+            != {k: v for k, v in expected["content"].items() if k != "consistent"}):
         reasons.append("project files changed since verification")
     if not expected["content"].get("complete", False):
         problems = expected["content"].get("problems") or []

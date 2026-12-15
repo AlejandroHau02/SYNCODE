@@ -118,6 +118,53 @@ class SupervisionTests(HarnessCase):
         self.assertFalse(marker.exists(), "the command ran without containment")
 
 
+class DrainCancellationTests(unittest.TestCase):
+    """RV-03: a pipe held open outside the supervised tree never blocks cleanup."""
+
+    def test_cancel_ends_a_drain_whose_pipe_stays_open(self):
+        read_fd, write_fd = os.pipe()
+        reader = os.fdopen(read_fd, "rb")
+        try:
+            drain = harness_checks._Drain(reader)
+            drain.start()
+            os.write(write_fd, b"partial output\n")
+            time.sleep(0.3)
+            started = time.monotonic()
+            drain.cancel()
+            self.assertFalse(drain.is_alive())
+            self.assertLess(time.monotonic() - started, 1.5)
+            reader.close()  # no reader left: closing cannot block
+            self.assertIn("partial output", drain.text())
+        finally:
+            os.close(write_fd)
+
+    @unittest.skipUnless(os.name == "posix", "a new session escapes a POSIX process group")
+    def test_writer_outside_the_group_is_an_explicit_error_within_the_bound(self):
+        pid_file = self.tmp / "escaped.pid"
+        code = ("import subprocess, sys\n"
+                f"p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'], "
+                "start_new_session=True)\n"
+                f"open({str(pid_file)!r}, 'w').write(str(p.pid))\n")
+        started = time.monotonic()
+        with mock.patch.object(harness_checks, "CLEANUP_TIMEOUT", 1):
+            result = harness_checks.run_command(self.tmp, {"id": "t", "run": python_command(code),
+                                                           "timeout": 30})
+        try:
+            self.assertEqual(result.status, "error", result)
+            self.assertIn("could not confirm", result.summary)
+            self.assertLess(time.monotonic() - started, 15)
+        finally:
+            os.kill(int(pid_file.read_text()), 9)
+
+    def setUp(self):
+        import tempfile
+        self._dir = tempfile.TemporaryDirectory()
+        self.tmp = Path(self._dir.name)
+
+    def tearDown(self):
+        self._dir.cleanup()
+
+
 class OutputBoundTests(HarnessCase):
     def run_cmd(self, code):
         return harness_checks.run_command(self.project, {"id": "t", "run": python_command(code),
@@ -125,18 +172,21 @@ class OutputBoundTests(HarnessCase):
 
     def test_retention_is_bounded_while_the_command_runs(self):
         peaks = []
-        original = harness_checks._Drain.run
+        drains = []
+        original_run, real_read = harness_checks._Drain.run, harness_checks.os.read
 
         def measured(self):
-            real_read = self.stream.read1
+            drains.append(self)
+            original_run(self)
 
-            def read1(size):
-                chunk = real_read(size)
-                peaks.append(len(self.tail))
-                return chunk
-            self.stream.read1 = read1
-            original(self)
+        def read(fd, size):
+            # Retained bytes at every read of the drained pipe, while the command runs.
+            for drain in drains:
+                if drain.fd == fd:
+                    peaks.append(len(drain.tail))
+            return real_read(fd, size)
         with mock.patch.object(harness_checks._Drain, "run", measured), \
+                mock.patch.object(harness_checks.os, "read", read), \
                 mock.patch("tempfile.TemporaryFile", side_effect=AssertionError("no temp file")):
             result = self.run_cmd("import sys\nfor _ in range(200): sys.stdout.write('x' * 50000 + '\\n')\nprint('END')")
         self.assertEqual(result.status, "passed", result)

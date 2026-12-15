@@ -185,6 +185,99 @@ class OwnershipTests(LifecycleCase):
         self.assertEqual((self.project / ".claude/settings.local.json").read_text("utf-8"), "{not json")
 
 
+class OwnershipRecoveryTests(LifecycleCase):
+    """RV-02: ownership is recorded durably with the batch and recoverable."""
+
+    def record(self):
+        path = lifecycle.store_dir(self.home, self.project) / lifecycle.RECORD
+        return json.loads(path.read_text("utf-8")) if path.exists() else None
+
+    def test_ownership_write_failure_after_commit_is_recovered(self):
+        # Reproduction on 2e707b1: AGENTS.md was created, the journal was gone,
+        # `recover` returned None and the ownership record was missing.
+        real = lifecycle._write_record
+
+        def fail_final(home, root, created, pending=None):
+            if pending is None:
+                raise OSError("disk full")
+            return real(home, root, created, pending)
+        with mock.patch.object(lifecycle, "_write_record", fail_final):
+            code, doc = self.proj("apply", "--agents", "codex")
+        self.assertEqual((code, doc["error"]["code"]), (1, "recovery-required"), doc)
+        self.assertTrue((self.project / "AGENTS.md").exists())
+        self.assertIsNotNone(self.record()["pending"])
+        code, doc = self.proj("status")
+        self.assertEqual(doc["project"]["transaction"], "pending-recovery")
+        code, doc = self.proj("recover")
+        self.assertEqual((code, doc["status"], doc["outcome"]),
+                         (0, "recovered", "ownership-completed"), doc)
+        self.assertEqual(self.record()["created"], ["AGENTS.md"])
+        self.assertNotIn("pending", self.record())
+        code, doc = self.proj("uninstall", "--agents", "codex", "--apply")
+        self.assertFalse((self.project / "AGENTS.md").exists())  # owned, so removed
+
+    def test_failure_before_commit_leaves_ownership_unchanged(self):
+        def boom(change, home, create_backup=True):
+            raise OSError("disk full")
+        with mock.patch.object(lifecycle, "write_with_backup", boom):
+            code, doc = self.proj("apply", "--agents", "codex")
+        self.assertEqual(code, 1)
+        self.assertFalse((self.project / "AGENTS.md").exists())
+        self.assertEqual(self.record()["created"], [])
+        self.assertNotIn("pending", self.record())
+
+    def test_crash_mid_batch_recovers_files_and_drops_the_intent(self):
+        real = sync.write_with_backup
+
+        def crash(change, home, create_backup=True):
+            real(change, home, create_backup)
+            raise KeyboardInterrupt
+        with mock.patch.object(lifecycle, "write_with_backup", crash), \
+                mock.patch.object(transaction, "_rollback", side_effect=RuntimeError("power loss")), \
+                mock.patch.object(lifecycle, "_write_record", wraps=lifecycle._write_record) as rec:
+            with self.assertRaises(KeyboardInterrupt):
+                lifecycle.run(self.project, ("codex",), hooks=False, uninstall=False, apply=True,
+                              home=self.home)
+        self.assertIsNotNone(self.record()["pending"])
+        code, doc = self.proj("recover")
+        self.assertEqual((code, doc["status"]), (0, "recovered"), doc)
+        self.assertFalse((self.project / "AGENTS.md").exists())
+        self.assertEqual(self.record()["created"], [])
+        self.assertNotIn("pending", self.record())
+
+    def test_removals_and_ownership_happen_under_the_batch_lock(self):
+        self.proj("apply", "--agents", "codex")
+        held = []
+        real = lifecycle._remove_empty
+
+        def probe(root, relatives, expect):
+            try:
+                with transaction.exclusive_home_lock(self.project, sync.ensure_safe,
+                                                     lifecycle.PROJECT_SCOPE):
+                    held.append(False)
+            except transaction.TransactionError as error:
+                held.append(error.code == "lock-busy")
+            return real(root, relatives, expect)
+        with mock.patch.object(lifecycle, "_remove_empty", probe):
+            code, doc = self.proj("uninstall", "--agents", "codex", "--apply")
+        self.assertEqual(held, [True])
+        self.assertFalse((self.project / "AGENTS.md").exists())
+
+
+class BlankPreservationTests(LifecycleCase):
+    def test_blank_only_file_round_trips_byte_for_byte(self):
+        # Reproduction on 2e707b1: six bytes of blanks came back as an empty file.
+        blanks = b" \t \t\r\n"  # six bytes: spaces, tabs and CRLF
+        (self.project / "AGENTS.md").write_bytes(blanks)
+        code, doc = self.proj("plan", "--agents", "codex")
+        self.proj("apply", "--agents", "codex", "--expect-plan", doc["project"]["fingerprint"])
+        code, doc = self.proj("uninstall", "--agents", "codex")
+        code, doc = self.proj("uninstall", "--agents", "codex", "--apply", "--expect-plan",
+                              doc["project"]["fingerprint"])
+        self.assertEqual(doc["status"], "applied", doc)
+        self.assertEqual((self.project / "AGENTS.md").read_bytes(), blanks)
+
+
 class BoundPlanTests(LifecycleCase):
     def test_reviewed_plan_applies_only_if_unchanged(self):
         write(self.project, "AGENTS.md", "# rules\n")

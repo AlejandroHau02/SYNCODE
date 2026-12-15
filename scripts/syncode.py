@@ -128,9 +128,12 @@ def cmd_verify(args) -> tuple[str, dict]:
     root = runtime.project_root(args.project)
     home = _home(args)
     facts, resolution = runtime.load(root)
-    trust = evidence.trust_status(home, root, resolution.config.commands)
+    # Resolve once: this resolution is checked against the approval, bound into
+    # the evidence and executed (never resolved again in between).
+    resolved = evidence.resolved_commands(resolution.config.commands, root)
+    trust = evidence.trust_status(home, root, resolution.config.commands, resolved)
     document = runtime.verify(facts, resolution, trust["state"] == "approved",
-                              run_commands=not args.no_commands)
+                              run_commands=not args.no_commands, resolved=resolved)
     document["trust"] = trust
     path = None if args.no_record else evidence.write_evidence(home, root, document)
     verdict = document["acceptance"]

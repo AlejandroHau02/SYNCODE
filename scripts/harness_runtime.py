@@ -22,15 +22,17 @@ import json
 import os
 from pathlib import Path
 import re
+import sys
 
 from cli_contract import SyncodeError
 from harness_checks import (
-    BUILTIN_NAMES, Context, Inventory, git_head, inventory, run_builtin, run_command, snapshot,
+    BUILTIN_NAMES, Context, Inventory, Result, inventory, run_builtin, run_command, snapshot,
 )
 from harness_registry import (
     HARNESS_DIR, ID_RE, PARAM_RE, SYNCODE_VERSION, Harness, Registry, load_registry,
     parse_version, satisfies, topological_order,
 )
+import harness_evidence as evidence
 from path_safety import is_link_or_reparse
 
 CONFIG_RELATIVE = ".syncode/harness.json"
@@ -417,7 +419,7 @@ def acceptance(results: list[dict]) -> dict:
             "reason": f"{len(passed)} required check(s) passed"}
 
 
-EVIDENCE_SCHEMA = 2
+EVIDENCE_SCHEMA = 3
 
 
 def load(root: Path, registry_root: Path = HARNESS_DIR) -> tuple[Facts, Resolution]:
@@ -427,14 +429,22 @@ def load(root: Path, registry_root: Path = HARNESS_DIR) -> tuple[Facts, Resoluti
     return facts, resolve(facts, config, registry)
 
 
-def binding(facts: Facts, resolution: Resolution, state: dict) -> dict:
-    """What the evidence is bound to; gate recomputes and compares it.
+def binding(facts: Facts, resolution: Resolution, state: dict,
+            resolved: list[dict] | None = None) -> dict:
+    """Every input the results depend on; gate recomputes and compares all of it.
 
-    HEAD is deliberately absent: evidence certifies the working-tree content
-    under the recorded inventory policy and rules, so history-only changes
-    (a commit of the same tree) keep it current. Returning to identical
-    content, configuration, registry and rules makes it current again.
+    Invariant: evidence stays current only while every condition it was
+    obtained under still holds. Bound: SYNCODE version, configuration (which
+    includes parameters, check severities and command definitions), registry
+    lock and applied harnesses, the inventory descriptor (policy, backend,
+    coverage, honoured rules and the pinned HEAD commit that rule provenance
+    and suppressions were decided against), the content, the Python version
+    that compiles project files, and the commands with the executables they
+    resolve to. Outside the guarantee (ADR-0011): the bytes of executables,
+    dependencies and environment that project commands use, and SYNCODE's own
+    code beyond its version.
     """
+    commands = resolution.config.commands
     return {
         "syncodeVersion": SYNCODE_VERSION,
         "project": os.path.normcase(str(facts.root)),
@@ -442,6 +452,8 @@ def binding(facts: Facts, resolution: Resolution, state: dict) -> dict:
         "registryLock": resolution.registry.lock_digest,
         "harnesses": resolution.harness_binding(),
         "inventory": facts.inventory.descriptor(),
+        "runtime": {"python": "%d.%d" % sys.version_info[:2]},
+        "commandsDigest": evidence.commands_digest(commands, facts.root, resolved),
         "content": state,
     }
 
@@ -454,17 +466,19 @@ def current_binding(root: Path, registry_root: Path = HARNESS_DIR) -> tuple[dict
 
 
 def _differences(start: dict, end: dict) -> list[str]:
-    labels = {"configDigest": "project configuration", "registryLock": "harness registry",
-              "harnesses": "applied harnesses", "inventory": "inventory or exclusion rules",
-              "syncodeVersion": "SYNCODE version", "project": "project root"}
-    reasons = [f"{label} changed" for key, label in labels.items() if start.get(key) != end.get(key)]
-    if start["content"]["digest"] != end["content"]["digest"]:
+    """Every bound input that differs between the start and the end of a run."""
+    labels = dict(evidence.BINDING_LABELS, project="project root")
+    reasons = [f"{labels.get(key, key)} changed"
+               for key in sorted((set(start) | set(end)) - {"content"})
+               if start.get(key) != end.get(key)]
+    if start["content"] != end["content"]:
         reasons.append("project files changed")
     return reasons
 
 
 def verify(facts: Facts, resolution: Resolution, commands_approved: bool,
-           run_commands: bool = True, registry_root: Path = HARNESS_DIR) -> dict:
+           run_commands: bool = True, registry_root: Path = HARNESS_DIR,
+           resolved: list[dict] | None = None) -> dict:
     """Run validators against one identified view; return the (unsigned) evidence.
 
     1. ``start``: a snapshot of the inventory resolved by ``load``; every byte a
@@ -482,7 +496,12 @@ def verify(facts: Facts, resolution: Resolution, commands_approved: bool,
     timestamps between those observations is outside this guarantee.
     """
     start = snapshot(facts.inventory)
-    start_binding = binding(facts, resolution, dict(start.summary(), consistent=True))
+    commands = resolution.config.commands
+    # One resolution: the one approved (caller), bound and executed (RV-04).
+    resolved = (resolved if resolved is not None
+                else evidence.resolved_commands(commands, facts.root))
+    executables = {c["id"]: c["resolved"] for c in resolved}
+    start_binding = binding(facts, resolution, dict(start.summary(), consistent=True), resolved)
     observations: list[str] = []
     results = []
     for check in resolution.checks:
@@ -498,7 +517,12 @@ def verify(facts: Facts, resolution: Resolution, commands_approved: bool,
             elif not run_commands:
                 result_status, summary, details = "skipped", "commands not run (--no-commands)", []
             else:
-                result = run_command(facts.root, check.command)
+                executable = executables.get(check.command["id"])
+                if executable is None:
+                    result = Result("error", "executable not found outside the project: "
+                                             f"{check.command['run'][0]}")
+                else:
+                    result = run_command(facts.root, check.command, executable)
                 result_status, summary, details = result.status, result.summary, result.details
         else:
             ctx = Context(facts.root, facts.inventory,
@@ -543,8 +567,7 @@ def verify(facts: Facts, resolution: Resolution, commands_approved: bool,
     return {
         "schemaVersion": EVIDENCE_SCHEMA, "product": "SYNCODE", "kind": "harness-evidence",
         "createdAt": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-        "binding": binding(facts, resolution, dict(start.summary(), consistent=not view)),
-        "informative": {"gitHead": git_head(facts.root)},
+        "binding": binding(facts, resolution, dict(start.summary(), consistent=not view), resolved),
         "harnesses": resolution.explain()["harnesses"],
         "checks": results,
         "acceptance": verdict,

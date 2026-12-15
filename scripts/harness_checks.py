@@ -58,7 +58,7 @@ GIT_HARDENING = ("-c", "core.fsmonitor=false", "-c", "core.untrackedCache=false"
 # Walk backend (no ``.git``): every file except pruned dependency/build folders
 # and nested repositories. A Git failure in a directory with ``.git`` also
 # walks, but the inventory is marked incomplete: it is not the Git file set.
-INVENTORY_POLICY = "syncode-inventory-v2"
+INVENTORY_POLICY = "syncode-inventory-v3"
 DIGEST_ALGORITHM = "sha256-path-content-v2"
 RULE_FILE = ".gitignore"
 MAX_LISTED = 4 * MAX_FILES
@@ -89,6 +89,9 @@ class Inventory:
     rules: tuple[tuple[str, str], ...] = ()   # (path, sha256) of honoured .gitignore files
     problems: tuple[str, ...] = ()
     excluded: tuple[tuple[str, int], ...] = ()
+    # Commit every Git object lookup of this inventory used (rule provenance,
+    # suppressions): pinned once, so HEAD moving during a run cannot mix states.
+    head: str | None = None
 
     def has(self, relative: str) -> bool:
         return relative in self._set
@@ -111,8 +114,8 @@ class Inventory:
         rules = hashlib.sha256("".join(f"{p}\0{h}\n" for p, h in self.rules)
                                .encode("utf-8", "surrogateescape")).hexdigest()
         return {"policy": INVENTORY_POLICY, "backend": self.source, "git": self.git,
-                "complete": self.complete, "rules": rules, "ruleFiles": len(self.rules),
-                "problems": list(self.problems[:10])}
+                "head": self.head, "complete": self.complete, "rules": rules,
+                "ruleFiles": len(self.rules), "problems": list(self.problems[:10])}
 
 
 def _excluded(relative: str) -> bool:
@@ -128,8 +131,11 @@ def _is_rule_name(relative: str) -> bool:
 
 def _git_env() -> dict:
     env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    # Objects as stored: no replace refs (they would let local refs redefine what
+    # a commit contains) and no on-demand fetch from a promisor remote (Git 2.44+;
+    # older Git in a partial clone is refused in _git_inventory).
     env.update(GIT_TERMINAL_PROMPT="0", GIT_CONFIG_NOSYSTEM="1", GIT_OPTIONAL_LOCKS="0",
-               LC_ALL="C")
+               GIT_NO_REPLACE_OBJECTS="1", GIT_NO_LAZY_FETCH="1", LC_ALL="C")
     return env
 
 
@@ -244,10 +250,14 @@ def is_git_repository(root: Path) -> bool:
 
 
 def git_head(root: Path) -> str | None:
-    """Informative only: evidence validity does not depend on HEAD (ADR-0011)."""
+    """The commit HEAD names now (None: no repository, or no commit yet).
+
+    Bound into evidence through the inventory descriptor (ADR-0011): rule
+    provenance and suppressions are decided against this commit.
+    """
     if not is_git_repository(root):
         return None
-    result = _git(root, "rev-parse", "--verify", "-q", "HEAD")
+    result = _git(root, "rev-parse", "--verify", "-q", "HEAD^{commit}")
     if result is None or result.returncode != 0:
         return None
     head = result.stdout.decode("ascii", "replace").strip()
@@ -265,18 +275,20 @@ def _blob_ids(raw: bytes, algorithm: str) -> set[str]:
     return ids
 
 
-def committed_blobs(root: Path, paths) -> dict | None:
-    """HEAD blob id per path (None when absent from HEAD); None if Git fails.
+def committed_blobs(root: Path, paths, commit: str | None) -> dict | None:
+    """Blob id per path in ``commit`` (None when absent); None if Git fails.
 
-    ``cat-file --batch-check`` reads objects only: no filters, no hooks, no
-    working-tree access, so repository configuration cannot run commands.
+    ``commit`` is the pinned commit id, never the symbolic HEAD. Without a
+    commit nothing is committed. ``cat-file --batch-check`` reads objects only:
+    no filters, no hooks, no working-tree access, no replace refs and no lazy
+    fetch (see _git_env); an object missing locally counts as absent.
     """
     paths = list(paths)
     answer = {p: None for p in paths}
     queried = [p for p in paths if "\n" not in p and "\r" not in p]
-    if not queried:
+    if not queried or not commit:
         return answer
-    data = "".join(f"HEAD:{p}\n" for p in queried).encode("utf-8", "surrogateescape")
+    data = "".join(f"{commit}:{p}\n" for p in queried).encode("utf-8", "surrogateescape")
     result = _git(root, "cat-file", "--batch-check=%(objectname) %(objecttype)", stdin_data=data)
     if result is None or result.returncode != 0:
         return None
@@ -308,7 +320,7 @@ def _open_nofollow(path: Path):
     return os.fdopen(os.open(path, flags), "rb")
 
 
-def _exclusion_rules(root: Path, listed: list[str]) -> tuple[tuple, list[str]]:
+def _exclusion_rules(root: Path, listed: list[str], head: str | None) -> tuple[tuple, list[str]]:
     """Every ``.gitignore`` Git consulted, and whether HEAD vouches for it.
 
     Git reads the rule file of every directory it enters. Those files are
@@ -354,7 +366,7 @@ def _exclusion_rules(root: Path, listed: list[str]) -> tuple[tuple, list[str]]:
             untrusted.append(f"{relative} (unreadable, linked or too large)")
         else:
             contents[relative] = raw
-    heads = committed_blobs(root, [*contents, *absent]) if contents or absent else {}
+    heads = committed_blobs(root, [*contents, *absent], head) if contents or absent else {}
     if heads is None:
         return (), ["could not compare .gitignore files with HEAD"]
     for relative, oid in absent.items():
@@ -414,7 +426,25 @@ def _limit(files: list[str], links: list[str], problems: list[str], truncated: b
     return files, links
 
 
+def _lazy_fetch_possible(root: Path) -> bool:
+    """A partial clone whose Git predates GIT_NO_LAZY_FETCH (2.44) could fetch
+    missing objects from the network during a lookup."""
+    promisor = _git(root, "config", "--get-regexp",
+                    r"^(extensions\.partialclone|remote\..*\.promisor)$")
+    if promisor is None or promisor.returncode != 0 or not promisor.stdout.strip():
+        return False
+    version = _git(root, "version")
+    found = re.search(rb"(\d+)\.(\d+)", version.stdout if version else b"")
+    return found is None or (int(found[1]), int(found[2])) < (2, 44)
+
+
 def _git_inventory(root: Path) -> Inventory | None:
+    problems: list[str] = []
+    head = git_head(root)  # pinned before listing: every object lookup uses this commit
+    if head is not None and _lazy_fetch_possible(root):
+        head = None
+        problems.append("partial clone with Git older than 2.44: committed objects are not "
+                        "read (a lookup could fetch from the network); upgrade Git")
     listing = _git_names(root, ["ls-files", "-z", "--cached", "--others",
                                 "--exclude-per-directory=" + RULE_FILE], MAX_LISTED)
     if listing is None:
@@ -422,7 +452,8 @@ def _git_inventory(root: Path) -> Inventory | None:
     names, truncated = listing
     unique = sorted(set(names))
     files, links, excluded = _classify(root, unique)
-    rules, problems = _exclusion_rules(root, unique)
+    rules, rule_problems = _exclusion_rules(root, unique, head)
+    problems += rule_problems
     # Runtime state is excluded because SYNCODE rewrites it; committed, it would
     # be project content hidden from the scans.
     tracked = _git_names(root, ["ls-files", "-z", "--cached", "--", ".syncode/evidence",
@@ -435,7 +466,7 @@ def _git_inventory(root: Path) -> Inventory | None:
     files, links = _limit(files, links, problems, truncated)
     return Inventory(root, tuple(files), "git", not problems, "; ".join(problems), git=True,
                      links=tuple(links), rules=rules, problems=tuple(problems),
-                     excluded=tuple(sorted(excluded.items())))
+                     excluded=tuple(sorted(excluded.items())), head=head)
 
 
 def _walk_inventory(root: Path, problems: list[str]) -> Inventory:
@@ -686,7 +717,7 @@ class Context:
             return False
         if raw is None or not self._bound(relative, hashlib.sha256(raw).hexdigest(), len(raw)):
             return False
-        heads = committed_blobs(self.root, [relative])
+        heads = committed_blobs(self.root, [relative], self.inventory.head)
         return bool(heads) and matches_commit(raw, heads.get(relative))
 
 
@@ -1015,35 +1046,73 @@ def redact(text: str) -> str:
     return text
 
 
+def _pipe_ready(fd: int, wait: float) -> bool:
+    """True when a read on ``fd`` will not block (data, end of file or error)."""
+    if os.name == "nt":
+        import msvcrt
+        available = ctypes.c_ulong(0)
+        if not _k32.PeekNamedPipe(msvcrt.get_osfhandle(fd), None, 0, None,
+                                  ctypes.byref(available), None):
+            return True  # broken pipe (writers gone) or error: the read returns at once
+        if available.value:
+            return True
+        time.sleep(wait)
+        return False
+    import select
+    return bool(select.select([fd], [], [], wait)[0])
+
+
 class _Drain(threading.Thread):
-    """Read a pipe to EOF keeping only a bounded tail in memory."""
+    """Read a pipe to EOF keeping only a bounded tail in memory.
+
+    Reads the raw descriptor only when a read cannot block, so ``cancel()``
+    ends the thread within one poll interval even while a process outside the
+    supervised tree keeps the pipe open (never a blocking read, never a close
+    racing a reader).
+    """
+
+    POLL = 0.05
 
     def __init__(self, stream):
         super().__init__(daemon=True)
         self.stream = stream
+        self.fd = stream.fileno()
         self.tail = bytearray()
         self.total = 0
+        self.eof = False
+        self._cancel = threading.Event()
+        self._lock = threading.Lock()
 
     def run(self):
         try:
-            while True:
-                chunk = self.stream.read1(1 << 16)
+            while not self._cancel.is_set():
+                if not _pipe_ready(self.fd, self.POLL):
+                    continue
+                chunk = os.read(self.fd, 1 << 16)
                 if not chunk:
+                    self.eof = True
                     break
-                self.total += len(chunk)
-                self.tail += chunk
-                if len(self.tail) > MAX_RETAINED_BYTES:
-                    del self.tail[:-MAX_RETAINED_BYTES]
+                with self._lock:
+                    self.total += len(chunk)
+                    self.tail += chunk
+                    if len(self.tail) > MAX_RETAINED_BYTES:
+                        del self.tail[:-MAX_RETAINED_BYTES]
         except (OSError, ValueError):
-            pass
+            self.eof = True  # broken pipe: every writer is gone
+
+    def cancel(self, wait: float = 2.0) -> None:
+        self._cancel.set()
+        self.join(wait)
 
     def text(self) -> str:
-        text = bytes(self.tail).decode("utf-8", "replace").replace("\r\n", "\n")
+        with self._lock:
+            retained, total = bytes(self.tail), self.total
+        text = retained.decode("utf-8", "replace").replace("\r\n", "\n")
         text = "".join(ch if ch in "\n\t" or ch.isprintable() else "?" for ch in text)
         text = redact(text)  # mask over the whole retained window, then cut
-        if self.total > len(self.tail) or len(text) > MAX_OUTPUT_CHARS:
+        if total > len(retained) or len(text) > MAX_OUTPUT_CHARS:
             body = text[-(MAX_OUTPUT_CHARS - 100):]
-            text = (f"[output truncated: {self.total} bytes produced; last {len(body)} "
+            text = (f"[output truncated: {total} bytes produced; last {len(body)} "
                     "characters kept]\n") + body
         return text
 
@@ -1062,6 +1131,8 @@ if os.name == "nt":
     _k32.AssignProcessToJobObject.argtypes = (wintypes.HANDLE, wintypes.HANDLE)
     _k32.TerminateJobObject.argtypes = (wintypes.HANDLE, wintypes.UINT)
     _k32.CloseHandle.argtypes = (wintypes.HANDLE,)
+    _k32.PeekNamedPipe.argtypes = (wintypes.HANDLE, wintypes.LPVOID, wintypes.DWORD,
+                                   wintypes.LPVOID, ctypes.POINTER(ctypes.c_ulong), wintypes.LPVOID)
     _k32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
     _k32.CreateToolhelp32Snapshot.argtypes = (wintypes.DWORD, wintypes.DWORD)
     _k32.OpenThread.restype = wintypes.HANDLE
@@ -1212,10 +1283,19 @@ class _Supervisor:
             self.job = None
 
 
-def run_command(root: Path, command: dict) -> Result:
-    """Run one approved project command: no shell, literal argv, bounded, supervised."""
+def run_command(root: Path, command: dict, executable: str | None = None) -> Result:
+    """Run one approved project command: no shell, literal argv, bounded, supervised.
+
+    ``executable`` is the path resolved when the commands were approved and
+    bound (verify passes it); it is never resolved again, so a PATH change in
+    between cannot launch a different program. Without it, it is resolved here.
+    """
     argv = list(command["run"])
-    executable = resolve_executable(argv[0], root)
+    if executable is not None:
+        if not os.path.isfile(executable):
+            return Result("error", f"the approved executable is no longer available: {executable}")
+    else:
+        executable = resolve_executable(argv[0], root)
     if executable is None:
         return Result("error", f"executable not found outside the project: {argv[0]} "
                                "(bare names are searched only in absolute PATH entries "
@@ -1262,10 +1342,12 @@ def run_command(root: Path, command: dict) -> Result:
         supervisor.close()
     if drain.is_alive():  # a pipe holder outside the supervised tree
         remaining = remaining or 1
-    try:
-        process.stdout.close()
-    except OSError:
-        pass
+        drain.cancel()   # ends within one poll interval: no blocking read to wait for
+    if not drain.is_alive():
+        try:
+            process.stdout.close()
+        except OSError:
+            pass
     text = drain.text()
     details = [text] if text else []
     if remaining != 0 or returncode is None:

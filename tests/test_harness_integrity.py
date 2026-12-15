@@ -329,15 +329,22 @@ class ViewIdentityTests(HarnessCase):
         self.assertIn("earlier SYNCODE format", result["reasons"][0])
 
     @unittest.skipUnless(git_available(), "git unavailable")
-    def test_head_is_informative_not_part_of_validity(self):
+    def test_head_is_bound_and_a_new_commit_needs_reverification(self):
+        # RV-01: rule provenance and suppressions are decided against HEAD, so
+        # HEAD is part of the evidence; a legitimate re-verification restores it.
         self.git_init()
         commit_all(self.project, "before")
         document = self.verify()
         self.assertEqual(document["acceptance"]["state"], "accepted", document["acceptance"])
-        self.assertEqual(len(document["informative"]["gitHead"]), 40)
-        self.assertNotIn("gitHead", document["binding"])
+        head = git(self.project, "rev-parse", "HEAD").strip()
+        self.assertEqual(document["binding"]["inventory"]["head"], head)
         evidence.write_evidence(self.home, self.project, document)
         commit_all(self.project, "history only, same tree")
+        current, _, _ = runtime.current_binding(self.project)
+        verdict = evidence.gate(self.home, current)
+        self.assertEqual(verdict["verdict"], "stale")
+        self.assertTrue(any("HEAD" in r for r in verdict["reasons"]), verdict)
+        evidence.write_evidence(self.home, self.project, self.verify())
         current, _, _ = runtime.current_binding(self.project)
         self.assertEqual(evidence.gate(self.home, current)["verdict"], "accepted")
 
