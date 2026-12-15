@@ -1,0 +1,51 @@
+{
+  "schemaVersion": 1,
+  "id": "git",
+  "version": "1.0.1",
+  "title": "Git hygiene",
+  "description": "Working-tree discipline, reviewable history and conflict-free files.",
+  "layer": "global",
+  "appliesWhen": null,
+  "requires": {
+    "engineering-core": ">=1.0.0 <2.0.0"
+  },
+  "conflicts": [],
+  "compatibility": {
+    "syncode": ">=0.5.0 <1.0.0",
+    "agents": [
+      "claude",
+      "codex"
+    ]
+  },
+  "instructions": [
+    "instructions.md"
+  ],
+  "agentInstructions": {},
+  "skills": [
+    "code-review"
+  ],
+  "checks": [
+    {
+      "id": "git.repository",
+      "builtin": "git-repository",
+      "severity": "advisory",
+      "locked": false,
+      "description": "Git lists the project (a .git marker that Git cannot read is an error)."
+    },
+    {
+      "id": "git.conflict-markers",
+      "builtin": "conflict-markers",
+      "severity": "required",
+      "locked": false,
+      "description": "No unresolved merge conflict markers in text files."
+    }
+  ],
+  "params": {},
+  "tools": [
+    {
+      "name": "git",
+      "use": "optional",
+      "purpose": "file inventory (hardened read-only invocation)"
+    }
+  ]
+}

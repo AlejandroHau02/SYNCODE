@@ -1,5 +1,7 @@
 # Registro de aprobaciones — Skill Scout v0.3
 
+> **Congelado desde SYNCODE 0.5.0** ([ADR-0011](ADR-0011.md)): experimental, fuera del catálogo activo y sin nuevas funcionalidades; el manifiesto de skills externas sigue vacío. El catálogo activo son los harnesses ([HARNESS_GUIDE.md](HARNESS_GUIDE.md)).
+
 Este módulo permite **preparar** una evaluación, **validar** un catálogo manualmente aprobado y **simular** rutas para el instalador opcional. **El gestor del registro por sí mismo** no instala, copia, ejecuta ni descarga código.
 
 ## 1. Preparar ficha pendiente

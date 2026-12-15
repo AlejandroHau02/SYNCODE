@@ -1,5 +1,7 @@
 # Instalación controlada de skills externas aprobadas — PR #10
 
+> **Congelado desde SYNCODE 0.5.0** ([ADR-0011](ADR-0011.md)): experimental, fuera del catálogo activo y sin nuevas funcionalidades; el manifiesto de skills externas sigue vacío. El catálogo activo son los harnesses ([HARNESS_GUIDE.md](HARNESS_GUIDE.md)).
+
 **Estado:** primer incremento experimental de Skill Scout v0.3. El manifiesto `registry/approved-skills.json` sigue **vacío**: no hay ninguna skill aprobada o instalable por defecto.
 
 ## 1. Revisar y aprobar antes de utilizar

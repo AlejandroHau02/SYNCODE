@@ -1009,6 +1009,17 @@
     "hub-code-reviewer": "Revisión de código independiente para cambios relevantes, regresiones y riesgos de seguridad.",
     "hub-application-security-auditor": "Auditoría independiente de seguridad de aplicaciones: fronteras de confianza, entradas, secretos y dependencias.",
   };
+  const HARNESS_ES = {
+    "engineering-core": "Principios de ingeniería y el protocolo de verificación con evidencia que comparten todos los agentes.",
+    "architecture": "Plan previo y registro de decisiones para cambios en límites, contratos y esquemas.",
+    "testing": "Evidencia de pruebas: comandos de prueba declarados que se ejecutan con aprobación explícita.",
+    "security": "Higiene de secretos y entradas no confiables; sus validaciones están bloqueadas.",
+    "git": "Disciplina del árbol de trabajo, historial revisable y archivos sin marcas de conflicto.",
+    "documentation": "README e instrucciones de agentes coherentes con el comportamiento real.",
+    "python": "Proyectos Python: sintaxis validada sin ejecutar código y metadatos de empaquetado válidos.",
+    "node": "Proyectos Node.js: package.json válido y un script de pruebas real.",
+    "frontend": "Interfaces web: marcado accesible y la skill ux-ui para el trabajo de interfaz.",
+  };
   const CLIENT_NAMES = { claude: "Claude Code", codex: "Codex" };
 
   function installedStatus(client, component) {
@@ -1054,21 +1065,44 @@
         upgrade ? el("p", { class: "note" }, el("a", { href: "#sincronizacion", class: "link", text: "Revisar la actualización en Sincronización" })) : null,
         info);
     };
+    const harnesses = o.harnesses || [];
+    const harnessCard = (h) => {
+      const required = h.checks.filter((c) => c.severity === "required").length;
+      const locked = h.checks.filter((c) => c.locked).length;
+      return el("li", { class: "panel component" },
+        el("h3", { text: `${h.id} ${h.version}` }),
+        el("p", { class: "summary", text: HARNESS_ES[h.id] || h.description || "Sin descripción." }),
+        el("p", { class: "note", text: [
+          h.layer === "global" ? "Global: se aplica a todos los proyectos" : "De dominio: se aplica cuando el proyecto lo requiere",
+          plural(h.checks.length, "validación", "validaciones") + (required ? ` (${required} obligatorias${locked ? `, ${locked} bloqueadas` : ""})` : ""),
+        ].join(" · ") }),
+        el("details", { class: "more" }, el("summary", { text: "Más información" }),
+          el("dl", {},
+            el("dt", { text: "Descripción original (inglés)" }), el("dd", { text: h.description || "—" }),
+            h.skills.length ? [el("dt", { text: "Skills" }), el("dd", { text: h.skills.join(", ") })] : null,
+            h.checks.length ? [el("dt", { text: "Validaciones" }),
+              el("dd", {}, el("ul", {}, h.checks.map((c) => el("li", { text: `${c.id} (${c.severity === "required" ? "obligatoria" : "orientativa"}${c.locked ? ", bloqueada" : ""})` }))))] : null)));
+    };
     const skillList = el("ul", { class: "components" }, skills.map(card));
     const specialistList = el("ul", { class: "components" }, specialists.map(card));
     frag.append(el("p", { class: "meta-line", text: [
+      plural(harnesses.length, "harness", "harnesses"),
       plural(skills.length, "skill", "skills"),
       plural(specialists.length, "especialista", "especialistas"),
       last ? (differing ? plural(differing, "componente difiere entre clientes", "componentes difieren entre clientes") : "sin diferencias entre clientes") : null,
       last ? `Estado según el diagnóstico de las ${formatTime(last.at)}` : "Sin datos de estado: ejecuta Diagnóstico",
     ].filter(Boolean).join(" · ") }));
+    frag.append(el("section", { "aria-labelledby": "cat-harnesses" },
+      el("h2", { id: "cat-harnesses", text: "Harnesses" }),
+      el("p", { class: "note", text: "Entornos verificables: instrucciones para los agentes y validaciones ejecutables que producen evidencia. Se usan con la CLI (syncode verify) en cada proyecto." }),
+      el("ul", { class: "components" }, harnesses.map(harnessCard))));
     frag.append(el("section", { "aria-labelledby": "cat-skills" },
       el("h2", { id: "cat-skills", text: "Skills" }),
       el("p", { class: "note", text: "Conocimiento especializado que Claude Code y Codex cargan cuando la tarea lo requiere." }),
       skillList));
     frag.append(el("section", { "aria-labelledby": "cat-specialists" },
-      el("h2", { id: "cat-specialists", text: "Especialistas" }),
-      el("p", { class: "note", text: "Asesores de segunda opinión, de solo lectura, que el agente principal puede consultar." }),
+      el("h2", { id: "cat-specialists", text: "Especialistas (heredados)" }),
+      el("p", { class: "note", text: "Retirados del catálogo activo en SYNCODE 0.5.0: ya no se recomiendan. Se muestran para que puedas revisar y retirar instalaciones existentes." }),
       specialistList));
     const others = el("section", { "aria-labelledby": "cat-others" },
       el("h2", { id: "cat-others", text: "Otros elementos instalados" }),

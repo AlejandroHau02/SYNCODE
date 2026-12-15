@@ -1,5 +1,7 @@
 # Capa de especialistas — v0.2 (vista previa)
 
+> **Heredado desde SYNCODE 0.5.0** ([ADR-0011](../docs/ADR-0011.md)): fuera del catálogo activo y ya no recomendado en las instrucciones globales. Se conserva para revisar y retirar instalaciones existentes (`doctor.py`, `remove.py`).
+
 **Objetivo:** extender el Engineering Hub instalado globalmente con asesores de segunda opinión, sin tocar la configuración de cada proyecto ni generar un enjambre automático.
 
 ## Diseño

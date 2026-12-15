@@ -1,0 +1,45 @@
+{
+  "schemaVersion": 1,
+  "id": "security",
+  "version": "1.1.0",
+  "title": "Security baseline",
+  "description": "Secrets hygiene and untrusted-input handling; its validators are locked.",
+  "layer": "global",
+  "appliesWhen": null,
+  "requires": {
+    "engineering-core": ">=1.0.0 <2.0.0"
+  },
+  "conflicts": [],
+  "compatibility": {
+    "syncode": ">=0.5.0 <1.0.0",
+    "agents": [
+      "claude",
+      "codex"
+    ]
+  },
+  "instructions": [
+    "instructions.md"
+  ],
+  "agentInstructions": {},
+  "skills": [
+    "application-security-audit"
+  ],
+  "checks": [
+    {
+      "id": "security.secrets",
+      "builtin": "secrets-scan",
+      "severity": "required",
+      "locked": true,
+      "description": "Heuristic: no high-confidence credential patterns (private keys, cloud and platform tokens) in any non-binary project file, scanned completely. Binary files are skipped by policy; unreadable files make it an error; 'syncode: allow-secret' counts only in committed content."
+    },
+    {
+      "id": "security.env-files",
+      "builtin": "env-files-excluded",
+      "severity": "required",
+      "locked": true,
+      "description": "No .env files are tracked or left unignored (.env.example and similar templates are allowed)."
+    }
+  ],
+  "params": {},
+  "tools": []
+}

@@ -40,6 +40,28 @@ SKILL_RE = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*\Z")
 AGENT_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*\Z")
 
 
+@dataclass(frozen=True)
+class Scope:
+    """Where a transaction may write: workspace, lock and managed destinations.
+
+    ``HOME_SCOPE`` is the historical global installation (unchanged). Other
+    scopes (e.g. a project, see harness_project) reuse the same journal,
+    rollback and recovery logic with their own fixed allow-list; journal paths
+    are always re-validated against the scope while recovering.
+    """
+
+    work_dir: str
+    lock_file: str
+    allowed: object            # callable(str) -> bool, POSIX path relative to the root
+    created_roots: tuple
+    # Where final backups go. None (home scope): next to the destination, as
+    # before. A project scope uses a private per-project folder in the SYNCODE
+    # home, so backups never land in the repository's working tree.
+    backup_dir: "Path | None" = None
+    # Trusted folder above backup_dir: path safety is checked from here down.
+    backup_base: "Path | None" = None
+
+
 class TransactionError(SyncodeError):
     """Transaction was rejected or needs explicit recovery.
 
@@ -86,14 +108,14 @@ def _sha(raw: bytes) -> str:
 
 
 @contextmanager
-def exclusive_home_lock(home: Path, ensure_safe):
+def exclusive_home_lock(home: Path, ensure_safe, scope: "Scope | None" = None):
     """Serialize applying and recovering across independent Python processes.
 
     Keep a fixed, validated lock file in home so a process killed mid-write
     releases its OS advisory lock automatically. Never unlink the lock path:
     unlinking could let two processes lock different inodes.
     """
-    lock_path = home / LOCK_FILE
+    lock_path = home / (scope or HOME_SCOPE).lock_file
     ensure_safe(lock_path, home)
     flags = (os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
              | getattr(os, "O_BINARY", 0))
@@ -153,6 +175,13 @@ def exclusive_home_lock(home: Path, ensure_safe):
             os.close(fd)
 
 
+def _scope_lock(home: Path, ensure_safe, scope: "Scope | None"):
+    """The home scope keeps the historical two-argument call (tests patch it)."""
+    if scope is None or scope is HOME_SCOPE:
+        return exclusive_home_lock(home, ensure_safe)
+    return exclusive_home_lock(home, ensure_safe, scope)
+
+
 def _flush_parent(directory: Path) -> None:
     """Durably flush directories where POSIX permits; Windows may not allow it."""
     if os.name == "nt":
@@ -194,7 +223,11 @@ def _allowed_relative(value: str) -> bool:
     return False
 
 
-def _read_journal(directory: Path, home: Path, ensure_safe) -> dict:
+HOME_SCOPE = Scope(WORK_DIR, LOCK_FILE, _allowed_relative, (".claude", ".agents", ".codex"))
+
+
+def _read_journal(directory: Path, home: Path, ensure_safe, scope: "Scope | None" = None) -> dict:
+    scope = scope or HOME_SCOPE
     ensure_safe(directory / JOURNAL, home)
     journal = directory / JOURNAL
     if not journal.is_file():
@@ -222,7 +255,7 @@ def _read_journal(directory: Path, home: Path, ensure_safe) -> dict:
         ):
             raise TransactionError("Invalid transaction entry structure")
         rel = record["path"]
-        if not _allowed_relative(rel) or rel in seen:
+        if not scope.allowed(rel) or rel in seen:
             raise TransactionError("Unsafe or duplicate transaction destination")
         seen.add(rel)
         if not isinstance(record["newSha256"], str) or not HEX64.fullmatch(record["newSha256"]):
@@ -244,9 +277,9 @@ def _read_journal(directory: Path, home: Path, ensure_safe) -> dict:
     if len(data["createdDirs"]) != len(set(data["createdDirs"])):
         raise TransactionError("Duplicate directory records")
     for rel in data["createdDirs"]:
-        if (not isinstance(rel, str) or rel.split("/")[0] not in (".claude", ".agents", ".codex")
+        if (not isinstance(rel, str) or rel.split("/")[0] not in scope.created_roots
             or "\\" in rel or any(part in ("", ".", "..") for part in rel.split("/"))
-            or rel == WORK_DIR):
+            or rel == scope.work_dir):
             raise TransactionError("Unsafe created directory path")
         if not any(item_path.startswith(rel + "/") for item_path in seen):
             raise TransactionError("Created directory is unrelated to managed changes")
@@ -292,14 +325,24 @@ def _new_dirs(path: Path, home: Path) -> list[str]:
     return dirs
 
 
-def _backups(data: dict, directory: Path, home: Path, ensure_safe) -> None:
-    """Preserve old versions in conventional .bak.* paths on successful apply."""
+def _backup_path(record: dict, home: Path, scope: "Scope | None") -> tuple[Path, Path]:
+    """(backup path, base it must stay inside) for a journal record."""
+    if scope is not None and scope.backup_dir is not None:
+        parent = PurePosixPath(record["path"]).parent
+        return (scope.backup_dir / Path(*parent.parts) / record["backup"],
+                scope.backup_base or scope.backup_dir)
+    return (home / Path(record["path"])).with_name(record["backup"]), home
+
+
+def _backups(data: dict, directory: Path, home: Path, ensure_safe,
+             scope: "Scope | None" = None) -> None:
+    """Preserve old versions as .bak.* files on successful apply."""
     for index, item in enumerate(data["entries"]):
         if item["snapshot"] is None:
             continue
-        dest = home / Path(item["path"])
-        backup = dest.with_name(item["backup"])
-        ensure_safe(backup, home)
+        backup, base = _backup_path(item, home, scope)
+        external = scope is not None and scope.backup_dir is not None
+        ensure_safe(backup, base)
         if backup.exists():
             raise TransactionError(
                 f"Backup path already exists: {backup}",
@@ -312,17 +355,32 @@ def _backups(data: dict, directory: Path, home: Path, ensure_safe) -> None:
                 "Snapshot hash changed before final backup",
                 code="integrity-mismatch",
             )
-        # Write a complete, separate copy in the workspace, then publish it
-        # atomically with an EXCLUSIVE hardlink. An interruption cannot leave
-        # a partially written final .bak file; the original snapshot stays
-        # separate and available for rollback.
-        prepared = directory / f"backup-ready-{index:04d}.bin"
-        with prepared.open("xb") as out:
-            out.write(original)
-            out.flush()
-            os.fsync(out.fileno())
-        os.chmod(prepared, item["originalMode"])
-        os.link(prepared, backup)
+        # Write a complete, separate copy, then publish it atomically with an
+        # EXCLUSIVE hardlink. An interruption cannot leave a partially written
+        # final .bak file; the original snapshot stays separate and available
+        # for rollback. An external backup folder gets its prepared copy in
+        # that same folder: a hardlink never crosses volumes.
+        if not external:
+            prepared = directory / f"backup-ready-{index:04d}.bin"
+        else:
+            backup.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+            ensure_safe(backup, base)
+            prepared = backup.with_name(f".{backup.name}.ready")
+            if prepared.exists() and not is_link_or_reparse(prepared) and prepared.is_file():
+                prepared.unlink()  # left by an interrupted earlier attempt of this backup
+        try:
+            with prepared.open("xb") as out:
+                out.write(original)
+                out.flush()
+                os.fsync(out.fileno())
+            os.chmod(prepared, item["originalMode"] if not external else 0o600)
+            os.link(prepared, backup)
+        finally:
+            if external and prepared.exists():
+                prepared.unlink()
+        if external and _sha(backup.read_bytes()) != item["oldSha256"]:
+            raise TransactionError(f"Backup verification failed: {backup}",
+                                   code="integrity-mismatch")
         print(f"BACKUP {backup}")
 
 
@@ -427,7 +485,7 @@ def _finish(directory: Path, outcome: str, report: TransactionReport) -> str:
 
 
 def _rollback(directory: Path, home: Path, ensure_safe,
-              report: TransactionReport | None = None) -> str:
+              report: TransactionReport | None = None, scope: "Scope | None" = None) -> str:
     """Finish or revert a journaled transaction; return its destination outcome.
 
     ``report.outcome`` is updated as soon as the outcome is known, so it stays
@@ -437,7 +495,7 @@ def _rollback(directory: Path, home: Path, ensure_safe,
     ensure_safe(directory / JOURNAL, home)
     if _is_empty_workspace(directory):
         return _finish(directory, "unknown", report)
-    data = _read_journal(directory, home, ensure_safe)
+    data = _read_journal(directory, home, ensure_safe, scope)
     if data["state"] == "committed":
         # Already past the commit point: never revert, only finish cleanup.
         return _finish(directory, "committed", report)
@@ -477,9 +535,14 @@ def _rollback(directory: Path, home: Path, ensure_safe,
                 raise TransactionError(
                     f"File has unrecognized changes; preserve journal and inspect: {dest}"
                 )
-        backup = (dest.with_name(record["backup"]) if record["backup"] else None)
+        backup = None
+        if record["backup"]:
+            backup, base = _backup_path(record, home, scope)
+            try:
+                ensure_safe(backup, base)
+            except (OSError, ValueError):
+                backup = None  # never touched through a link; restoring proceeds
         if backup is not None:
-            ensure_safe(backup, home)
             if backup.exists() and _sha(backup.read_bytes()) != old_hash:
                 raise TransactionError(f"Backup file changed; manual recovery required: {backup}")
         actions.append((record, dest, original, action, backup))
@@ -513,7 +576,8 @@ def _rollback(directory: Path, home: Path, ensure_safe,
     return _finish(directory, "rolled-back", report)
 
 
-def recover(home: Path, ensure_safe, report: TransactionReport | None = None) -> str | None:
+def recover(home: Path, ensure_safe, report: TransactionReport | None = None,
+            scope: "Scope | None" = None) -> str | None:
     """Explicit recovery; refuse concurrent installation and unknown modifications.
 
     Return None when there is nothing to recover, otherwise the outcome of the
@@ -522,20 +586,22 @@ def recover(home: Path, ensure_safe, report: TransactionReport | None = None) ->
     result keeps the truthiness of the former bool return value. When it
     raises, ``report.outcome`` keeps any terminal outcome already reached.
     """
-    directory = home / WORK_DIR
+    scope = scope or HOME_SCOPE
+    directory = home / scope.work_dir
     ensure_safe(directory / JOURNAL, home)
     if not directory.exists():
         return None
-    with exclusive_home_lock(home, ensure_safe):
+    with _scope_lock(home, ensure_safe, scope):
         # Recheck after acquiring the process-wide lock.
         ensure_safe(directory / JOURNAL, home)
         if not directory.exists():
             return None
-        return _rollback(directory, home, ensure_safe, report)
+        return _rollback(directory, home, ensure_safe, report, scope)
 
 
 def apply_transaction(changes, home: Path, verify_change, write_change, ensure_safe,
-                      report: TransactionReport | None = None) -> None:
+                      report: TransactionReport | None = None,
+                      scope: "Scope | None" = None) -> None:
     """Exclusive, crash-recoverable application of an approved batch.
 
     ``report.outcome`` describes the destinations whether this returns or raises.
@@ -544,24 +610,29 @@ def apply_transaction(changes, home: Path, verify_change, write_change, ensure_s
     report.outcome = "not-started"
     if not changes:
         return
-    with exclusive_home_lock(home, ensure_safe):
-        _apply_transaction_locked(changes, home, verify_change, write_change, ensure_safe, report)
+    with _scope_lock(home, ensure_safe, scope):
+        _apply_transaction_locked(changes, home, verify_change, write_change, ensure_safe, report,
+                                  scope)
 
 
 def apply_planned_transaction(plan, home: Path, verify_change, write_change, ensure_safe,
-                              report: TransactionReport | None = None):
+                              report: TransactionReport | None = None,
+                              scope: "Scope | None" = None, after_commit=None):
     """Build and apply a batch under ONE acquisition of the exclusive home lock.
 
     ``plan()`` runs while the lock is held and after the pending-transaction
     check, before the workspace is created or any destination is touched; it
     returns the changes to apply or raises to reject (e.g. a stale bound plan).
     The lock is not re-entrant, so callers must not take it themselves.
+    ``after_commit(changes)`` runs under the same lock once the batch is
+    committed (or when it was empty); its failures leave the batch committed.
     Returns the changes that were applied (possibly empty).
     """
     report = report if report is not None else TransactionReport()
     report.outcome = "not-started"
-    with exclusive_home_lock(home, ensure_safe):
-        directory = home / WORK_DIR
+    scope = scope or HOME_SCOPE
+    with _scope_lock(home, ensure_safe, scope):
+        directory = home / scope.work_dir
         # Validate parents through the journal path: ensure_safe(directory)
         # would reject an existing workspace directory as "not a regular file"
         # (unsafe-path) instead of reporting the pending transaction.
@@ -575,12 +646,15 @@ def apply_planned_transaction(plan, home: Path, verify_change, write_change, ens
         changes = plan()
         if changes:
             _apply_transaction_locked(changes, home, verify_change, write_change,
-                                      ensure_safe, report)
+                                      ensure_safe, report, scope)
+        if after_commit is not None:
+            after_commit(changes)
         return changes
 
 
 def _apply_transaction_locked(changes, home: Path, verify_change, write_change, ensure_safe,
-                              report: TransactionReport | None = None):
+                              report: TransactionReport | None = None,
+                              scope: "Scope | None" = None):
     """Stage preimages first; write, then commit or revert the entire batch."""
     report = report if report is not None else TransactionReport()
     if not changes:
@@ -588,7 +662,8 @@ def _apply_transaction_locked(changes, home: Path, verify_change, write_change, 
     if len(changes) > MAX_FILES:
         raise TransactionError(f"Refusing transaction of more than {MAX_FILES} files",
                                code="transaction-limit")
-    directory = home / WORK_DIR
+    scope = scope or HOME_SCOPE
+    directory = home / scope.work_dir
     ensure_safe(directory / JOURNAL, home)
     if directory.exists() or is_link_or_reparse(directory):
         raise TransactionError("Unfinished transaction exists; run sync.py --recover",
@@ -606,7 +681,7 @@ def _apply_transaction_locked(changes, home: Path, verify_change, write_change, 
         for index, change in enumerate(changes):
             verify_change(change, home)
             rel = _relative(change.path, home)
-            if not _allowed_relative(rel):
+            if not scope.allowed(rel):
                 raise TransactionError(
                     f"Unsupported managed destination: {rel}",
                     code="unsafe-path",
@@ -633,9 +708,13 @@ def _apply_transaction_locked(changes, home: Path, verify_change, write_change, 
             })
             created.extend(_new_dirs(change.path, home))
         journal["createdDirs"] = list(dict.fromkeys(created))
-        # Final preflight before recording the durable intent.
+        # Final preflight before recording the durable intent. Backup paths are
+        # checked too: an unsafe backup folder must stop the batch before any write.
         for change in changes:
             verify_change(change, home)
+        for entry in journal["entries"]:
+            if entry["backup"]:
+                ensure_safe(*_backup_path(entry, home, scope))
         journal["state"] = "pending"
         phase = "pending"
         _save_journal(directory, journal)
@@ -649,7 +728,7 @@ def _apply_transaction_locked(changes, home: Path, verify_change, write_change, 
             if not destination.is_file() or _sha(destination.read_bytes()) != item["newSha256"]:
                 raise TransactionError(f"Post-write integrity mismatch: {destination}",
                                        code="integrity-mismatch")
-        _backups(journal, directory, home, ensure_safe)
+        _backups(journal, directory, home, ensure_safe, scope)
         journal["state"] = "committed"
         # The commit point is the atomic replacement inside _save_journal. A
         # later failure in that call (e.g. a POSIX directory fsync) is handled
@@ -684,7 +763,7 @@ def _apply_transaction_locked(changes, home: Path, verify_change, write_change, 
         # it reports "committed" and never reverts.
         report.outcome = "recovery-pending" if phase == "pending" else "not-started"
         try:
-            _rollback(directory, home, ensure_safe, report)
+            _rollback(directory, home, ensure_safe, report, scope)
         except Exception as rollback_error:
             if not isinstance(original, Exception):
                 # Defect fix: an interrupt must stay an interrupt (exit 130)

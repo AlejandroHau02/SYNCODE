@@ -198,7 +198,7 @@ class StaleRejectionTests(BoundPlanCase):
     def test_source_resource_change_in_checkout_is_stale(self):
         # A separate checkout copy whose skill source changes after review.
         checkout = Path(self.tmp.name) / "checkout"
-        for part in ("scripts", "core", "adapters", "skills", "registry", "specialists"):
+        for part in ("scripts", "harnesses", "skills", "registry", "specialists"):
             shutil.copytree(ROOT / part, checkout / part,
                             ignore=shutil.ignore_patterns("__pycache__"))
         home = Path(self.tmp.name) / "home2"

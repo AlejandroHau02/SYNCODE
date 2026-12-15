@@ -4,7 +4,7 @@ Aplicación de escritorio para Windows 11 con tres secciones y la recuperación 
 
 - **Diagnóstico**: resultado real de [SYNCODE Doctor](../scripts/doctor.py).
 - **Sincronización**: vista previa calculada por el planificador real (`sync.py --preview`). Muestra el objetivo y el alcance elegidos, los cambios propuestos agrupados por cliente y un identificador técnico del plan, que no autoriza ninguna ejecución.
-- **Catálogo** (Fase 3): las 5 skills y los 5 especialistas de SYNCODE, qué hace cada uno, su estado en Claude Code y Codex (según el último diagnóstico) y otros elementos instalados que SYNCODE no gestiona. Solo consulta (`catalog.py`).
+- **Catálogo** (Fase 3; harnesses desde SYNCODE 0.5.0): los **harnesses** del registro (catálogo activo: capa, validaciones obligatorias y bloqueadas, skills), las 5 skills y los 5 especialistas **heredados** de SYNCODE, qué hace cada uno, su estado en Claude Code y Codex (según el último diagnóstico) y otros elementos instalados que SYNCODE no gestiona. Solo consulta (`catalog.py`).
 - **Recuperar** (Fase 3): cuando Diagnóstico detecta una operación interrumpida, «Recuperar operación interrumpida…» ejecuta, tras confirmar, el `sync.py --recover` del núcleo con un token de un solo uso ([ADR-0010](../docs/ADR-0010.md)).
 - **Aplicar** (Fase 2B): tras una confirmación explícita, ejecuta **exactamente** el plan revisado con `sync.py --apply --expect-plan <huella>`. La huella se guarda solo en Rust y la UI recibe un id de un solo uso. El núcleo vuelve a comprobar el plan bajo su bloqueo transaccional y no aplica nada si algo cambió. Antes de cada proceso, la app verifica la integridad de todo el runtime y el núcleo contra una tabla compilada en el ejecutable ([ADR-0009](../docs/ADR-0009.md)).
 

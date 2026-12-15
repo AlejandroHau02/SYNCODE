@@ -1,143 +1,74 @@
 # SYNCODE
 
-**SYNchronized COde Development Environment** — entorno personal de ingeniería AI-first para Claude Code y Codex.
+**Infraestructura local-first de ingeniería agéntica basada en Harness Engineering** para Claude Code, Codex y futuros agentes.
 
-*Un mismo criterio. Diferentes inteligencias.*
+*Un mismo criterio. Diferentes inteligencias. Evidencia antes que afirmaciones.*
 
-El repositorio y los marcadores de configuración mantienen por ahora sus identificadores técnicos `ai-engineering-hub` para conservar compatibilidad con las instalaciones actuales.
+Estado: **0.5.0 — Harness Foundation** (rama `feat/syncode-harness-foundation`). Python 3.10+ (stdlib); sin servicios externos ni telemetría. El repositorio y los marcadores conservan el identificador técnico `ai-engineering-hub` por compatibilidad con instalaciones existentes. Repositorio público, separado de cualquier empleador.
 
-Estado: **v0.3 en validación final**, con cinco skills propias y cinco especialistas opcionales para cada cliente (uno por skill, incluido el auditor AppSec). Hay evidencia E2E local en Windows; quedan una comparación controlada sin Hub y la decisión de cierre/etiquetado. Este repositorio es público y está separado de cualquier empleador.
+## Qué es un harness en SYNCODE
 
-## Objetivo
+Un harness no es un prompt: es un paquete **versionado y verificable** que combina:
 
-Usar agentes de programación que inspeccionen el contexto, cuestionen decisiones de riesgo, propongan alternativas viables y verifiquen resultados, sin reconfigurar cada proyecto.
+- **instrucciones** para cada agente, renderizadas desde una única fuente;
+- **validadores ejecutables**, deterministas y de solo lectura, más los comandos del proyecto aprobados por el usuario;
+- **políticas**: severidad, bloqueo de controles de seguridad no desactivables, dependencias, conflictos y compatibilidad;
+- **evidencia** firmada y vinculada al estado exacto del código, con un **gate** que distingue `accepted`, `rejected`, `incomplete`, `stale`, `no-evidence` e `invalid`.
 
-## Incluye
-
-- [Engineering Core](core/ENGINEERING_CORE.md): principios globales de ingeniería.
-- [Adaptadores](adapters/): instrucciones globales específicas para Claude Code y Codex.
-- [Skills](skills/): arquitectura, UX/UI, backend, revisión de código y auditoría de seguridad de aplicaciones (AppSec).
-- [Especialistas](specialists/README.md): catálogo común y agentes nativos de Claude/Codex; instalación global opcional con `--specialists`.
-- [Instalador](scripts/sync.py): Python estándar, simulación por defecto, aplicación opcional con respaldo y salida JSON versionada (`--format json`).
-- [SYNCODE Doctor](scripts/doctor.py): diagnóstico local de instrucciones, skills, especialistas, herramientas disponibles y recuperación pendiente; sin ejecutar agentes ni alterar archivos.
-- [SYNCODE Desktop](desktop/README.md) 0.4.0 para Windows: diagnóstico, catálogo, vista previa, aplicación vinculada y recuperación desde una app (Tauri 2 con Python embebido); ZIP portable e instalador NSIS generados en CI.
-- [Pruebas](tests/test_sync.py) y CI para validar instalación segura.
-- [Evaluaciones](evals/README.md) de criterio, UX/UI, implementación y revisión cruzada; [rúbrica](evals/RUBRIC.md) y [calculadora local](scripts/score_evals.py).
-- [Registro de skills](registry/README.md): baselines v0.1 para upgrades verificados, fichas de revisión y aprobaciones manuales de capacidades externas (sin instalaciones automáticas).
+Las instrucciones orientan; los validadores comprueban; los hooks de los agentes, donde existen, aplican. La [matriz de garantías](docs/ADR-0011.md#matriz-de-garantías) dice qué protege cada mecanismo y qué no.
 
 ## Inicio rápido
 
-Requisitos: Python 3.10+; Claude Code o Codex instalados por separado.
-
-1. Clona este repositorio y abre una terminal en su raíz.
-2. Revisa los cambios propuestos sin escribir nada:
-
-   ```bash
-   python scripts/sync.py --target both
-   ```
-
-3. Inspecciona las políticas y, si estás de acuerdo, instala:
-
-   ```bash
-   python scripts/sync.py --target both --apply
-   ```
-
-4. Inicia una **nueva sesión** de Claude Code o Codex en cualquier proyecto.
-
-En Windows también puedes utilizar `py -3`. Lee [la guía de instalación](docs/INSTALL.md) para conflictos, respaldos y rollback.
-
-## Actualizar skills existentes de v0.1
-
-La v0.2 incluye controles de calidad respaldados por las evaluaciones y permite **proponer** upgrades seguros de skills v0.1 con comprobación de contenido y respaldos. Desde la raíz del repositorio:
-
 ```powershell
-python scripts/sync.py --target both --upgrade-skills
+# 1. Instrucciones globales y skills para Claude Code y Codex (vista previa; luego --apply)
+python scripts/sync.py --target both
+python scripts/sync.py --target both --apply
+
+# 2. En cualquier proyecto
+python <SYNCODE>/scripts/syncode.py resolve --project .   # harnesses aplicados y por qué
+python <SYNCODE>/scripts/syncode.py project init --project .
+python <SYNCODE>/scripts/syncode.py trust --project .     # el usuario aprueba los comandos
+python <SYNCODE>/scripts/syncode.py verify --project .    # validación + evidencia
+python <SYNCODE>/scripts/syncode.py gate --project .
+
+# 3. Opcional: instrucciones y hooks del agente dentro del repositorio
+python <SYNCODE>/scripts/syncode.py project apply --project . --hooks
 ```
 
-Esto **no escribe nada**. Para aplicar un upgrade después de revisarlo, se requiere además `--apply`. El script rechaza skills personalizadas y archivos sin baseline conocido. Consulta [ADR-0002](docs/ADR-0002.md) y [la guía de instalación](docs/INSTALL.md).
+Guía completa: [docs/HARNESS_GUIDE.md](docs/HARNESS_GUIDE.md) · Agentes: [docs/HARNESS_AGENTS.md](docs/HARNESS_AGENTS.md) · Instalación y rollback: [docs/INSTALL.md](docs/INSTALL.md).
 
-La instalación global de v0.2 y los especialistas se validó en Windows, y el CI se ejecuta en Windows y Linux. La [interfaz local de gestión](https://github.com/AlejandroHau02/ai-engineering-hub/issues/4) queda planeada para una etapa posterior.
+## Componentes
 
-## Especialistas globales opcionales
+| Componente | Descripción |
+| --- | --- |
+| [Harness Registry](harnesses/) | 9 harnesses (6 globales: engineering-core, architecture, testing, security, git y documentation; 3 de dominio: python, node y frontend) con lock de integridad SHA-256. |
+| Harness Runtime (`scripts/harness_*.py`) | Descubrimiento, resolución con dependencias, ciclos, conflictos y versiones; composición global → dominio → proyecto; validación; evidencia; gate. Independiente de la UI. |
+| [CLI `syncode`](scripts/syncode.py) | `harness`, `discover`, `resolve`, `verify`, `gate`, `trust`, `project`, `diagnose`, `hook`; reenvía `sync` y `doctor`. |
+| [Instalador global](scripts/sync.py) | Dry-run por defecto, transacciones con respaldo y recuperación, planes vinculados por huella. El bloque global se genera desde los harnesses globales. |
+| [Doctor](scripts/doctor.py) | Diagnóstico de la instalación global, sin escrituras. |
+| [Skills](skills/) | architecture-review, ux-ui, backend-engineering, code-review y application-security-audit, declaradas por los harnesses que las usan. |
+| [SYNCODE Desktop](desktop/README.md) | App de Windows (Tauri + Python embebido): diagnóstico, sincronización, recuperación y catálogo, que muestra ahora los harnesses. Consume el mismo núcleo. |
 
-```powershell
-python scripts/sync.py --target both --specialists
-```
+## Self-hosting
 
-El primer paso es un dry-run; añade definiciones globales a `~/.claude/agents/` y `~/.codex/agents/` solo con `--apply`. Los especialistas se limitan a revisión y asesoría; no reemplazan al agente principal. Consulta [instalación, límites de permisos y ejemplos](specialists/README.md). En Codex las restricciones de solo lectura son instrucciones, no un sandbox independiente.
-
-## Auditoría de seguridad de aplicaciones (quinta skill propia)
-
-La skill [application-security-audit](skills/application-security-audit/SKILL.md) permite revisar código, APIs, autorización y aislamiento entre tenants, secretos, dependencias y configuraciones de despliegue, con hallazgos sustentados en evidencia y pruebas de regresión. **No es un agente adicional, un escáner activo ni un servicio en segundo plano.**
-
-Al revisar riesgos dependientes de versiones o vulnerabilidades recientes, instruye al asistente a consultar fuentes primarias (OWASP, MITRE CWE, NIST, CISA KEV, OSV y avisos de proveedores) si hay acceso autorizado a internet; debe registrar la fecha de consulta o declarar falta de verificación si está offline. No se actualiza a sí misma ni ejecuta herramientas sin autorización.
-
-Se instala exactamente como las demás skills propias: con el comando habitual `python scripts/sync.py --target both` para simular y `--apply` para aplicar, sin flags nuevos. Desde Desktop 0.4.0 tiene además su especialista de segunda opinión, `hub-application-security-auditor` (solo lectura, opcional con `--specialists`); antes faltaba en el catálogo ([ADR-0010](docs/ADR-0010.md)).
+SYNCODE se desarrolla con su propio harness ([`.syncode/harness.json`](.syncode/harness.json)): `syncode verify --project .` ejecuta la suite completa y la comprobación del lock como comandos aprobados, junto con los validadores globales y de dominio. CI (Ubuntu y Windows) repite esa verificación en un home aislado.
 
 ## Principios de seguridad
 
-El instalador no ejecuta código de terceros. En el flujo normal no descarga skills; **solo con `--approved-skills`** consulta archivos aprobados de GitHub para verificar su integridad antes de proponer cambios. Solo actualiza skills v0.1 reconocidas cuando lo autorizas mediante las opciones de upgrade y aplicación; nunca sobreescribe personalizaciones desconocidas. Las instrucciones personales fuera del bloque gestionado se conservan y los cambios se respaldan.
+- El instalador y el runtime no ejecutan código de terceros. Los validadores integrados no ejecutan código del proyecto (Python se compila, no se ejecuta).
+- Un repositorio no puede definir harnesses, desactivar políticas bloqueadas ni aprobar sus propios comandos: la aprobación vive en `~/.syncode/`, fuera del repositorio.
+- Las instrucciones personales fuera de los bloques gestionados se conservan; todo cambio tiene vista previa, respaldo y recuperación.
+- **No publiques aquí claves, información de clientes, código propietario, logs ni contexto privado de proyectos.**
 
-**No publiques aquí claves, información de clientes, código propietario, logs ni contexto privado de proyectos.**
+## Componentes heredados (fuera del catálogo activo desde 0.5.0)
 
-## Skill Scout (v0.3, prototipo en desarrollo)
+- **Especialistas `hub-*`** (`--specialists`): ya no se recomiendan; se conservan Doctor, `remove.py` y la instalación explícita para revisar y retirar instalaciones existentes. Ver [specialists/README.md](specialists/README.md).
+- **Skill Scout, registro de aprobaciones y `--approved-skills`**: experimentales y congelados; el manifiesto sigue vacío. Ver [SKILL_SCOUT.md](docs/SKILL_SCOUT.md), [SKILL_REGISTRY.md](docs/SKILL_REGISTRY.md) y [APPROVED_INSTALL.md](docs/APPROVED_INSTALL.md).
+- **Evaluaciones manuales** (`evals/`): evidencia histórica de v0.1–v0.3 ([cierre v0.3](docs/SYNCODE_V03_EXIT.md)).
 
-Una herramienta de consulta de solo lectura que busca **repositorios candidatos** y analiza un `SKILL.md` externo fijado a un commit, sin instalarlo:
+## Decisiones y registro
 
-```powershell
-python scripts/skill_scout.py discover --query "agent skills" --limit 5
-python scripts/skill_scout.py locate --repo "owner/repo" --limit 20
-python scripts/skill_scout.py inspect --url "https://github.com/owner/repo/blob/<commit-sha-40-caracteres>/skills/example/SKILL.md" --related
-```
-
-Devuelve JSON con procedencia, hashes y señales de riesgo. **Todos los resultados requieren revisión humana.** La búsqueda inicial no verifica skills individuales; `locate` confirma rutas existentes y `inspect --related` examina una selección limitada de archivos del mismo directorio. El escaneo no certifica seguridad y la compatibilidad con Claude/Codex queda pendiente de pruebas. No existe **aprobación ni promoción automática**: el instalador opcional `sync.py --approved-skills` admite únicamente fuentes fijadas y aprobadas manualmente de un solo `SKILL.md`. Consulta [la guía](docs/SKILL_SCOUT.md) y [ADR-0003](docs/ADR-0003.md).
-
-## Registro de revisiones y aprobaciones (v0.3)
-
-La revisión y la aprobación humana son etapas independientes del descubrimiento. El manifiesto `registry/approved-skills.json` inicia vacío, y el gestor asociado solo imprime resultados:
-
-```powershell
-python scripts/skill_registry.py review-template --report scout-report.json
-python scripts/skill_registry.py validate
-python scripts/skill_registry.py plan --target both
-```
-
-**No se instala ninguna skill externa ni existe `--apply`** en el gestor. El plan marca potenciales destinos y conflictos; las fichas requieren licencia, riesgos, compatibilidad y aprobación revisados manualmente. Consulta [la guía](docs/SKILL_REGISTRY.md) y [ADR-0004](docs/ADR-0004.md).
-
-## Instalación verificada de skills aprobadas (PR #10, experimental)
-
-La instalación opcional de skills externas aprobadas utiliza el `sync.py` existente, con **dry-run predeterminado** y un mecanismo de **rollback por lote y recuperación explícita** ante interrupciones. El manifiesto continúa vacío; no se instala ninguna skill de terceros por defecto.
-
-```powershell
-python scripts/sync.py --target both --approved-skills
-# Aplicar solo después de revisar y aprobar el plan:
-python scripts/sync.py --target both --approved-skills --apply
-```
-
-Primero se comprueba el estado declarado de licencia/aprobación en el manifiesto (que debe haber sido revisado manualmente), compatibilidad de cada cliente, el SHA del commit, blob y SHA-256 de la fuente. Este incremento **solo soporta skills autónomas de un único `SKILL.md`**; se rechazan dependencias dentro de su directorio. Consulta [la guía](docs/APPROVED_INSTALL.md), [la recuperación de instalaciones](docs/TRANSACTION_RECOVERY.md) y [ADR-0005](docs/ADR-0005.md).
-
-## Evidencia de validación local v0.3
-
-En Windows se ejecutaron 156 pruebas unitarias (`OK`, 7 omitidas), sincronización global e instalación aislada de los 20 componentes en ambos clientes, Doctor/JSON, delegación explícita de `hub-backend-auditor` en Claude y Codex y pruebas E05/E08. Una skill externa fijada por commit (`verification-before-completion`) se inspeccionó, verificó por SHA-256, reconoció en ambos clientes y se instaló/retiró mediante el gestor **solo en home temporal**, conservando respaldos. El manifiesto oficial sigue vacío: cero skills externas aprobadas globalmente.
-
-Esto no demuestra aún ganancia causal de calidad frente a los modelos sin Syncode ni equivale a una certificación de seguridad. Evidencia, límites y pendientes: [criterios de cierre v0.3](docs/SYNCODE_V03_EXIT.md) y [expediente QA externo #14](https://github.com/AlejandroHau02/ai-engineering-hub/issues/14).
-
-## Diagnóstico y salida estructurada (preparación Desktop)
-
-```powershell
-python scripts/doctor.py --target both
-python scripts/doctor.py --target both --format json
-python scripts/sync.py --target both --format json
-```
-
-El Doctor no ejecuta los clientes ni descarga información; muestra estado de instalación y conflictos. `sync.py --format json` describe operaciones y resultados sin cambiar el modo de texto ni el requisito explícito de `--apply`. El formato es un contrato de datos para una futura aplicación local, **no** un servidor ni una interfaz HTTP. Consulta [contratos CLI](docs/SYNCODE_CLI_CONTRACT.md) y [criterios para cerrar v0.3](docs/SYNCODE_V03_EXIT.md).
-
-## Roadmap
-
-- **v0.1:** núcleo reutilizable, skills propias, instalación segura y pruebas.
-- **v0.2:** upgrades verificados, controles de calidad y capa opcional de especialistas nativos.
-- **v0.3 (en validación final):** inspección, aprobación e instalación controlada de skills externas autónomas y quinta skill propia de auditoría AppSec; bundles y fuentes adicionales siguen pendientes.
-
-Consulta [ADR-0001](docs/ADR-0001.md) para las decisiones de arquitectura.
+- [ADR-0011 — Harness Foundation](docs/ADR-0011.md) (actual); ADR-0001 a ADR-0010 documentan las etapas anteriores.
+- [Auditoría SYNCODE-00](docs/HARNESS_AUDIT.md) · [Registro de ejecución](docs/HARNESS_PROGRESS.md).
 
 **Licencia:** pendiente de decisión. La visibilidad pública no implica permisos generales de reutilización.

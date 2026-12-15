@@ -1,0 +1,80 @@
+{
+  "harnesses": {
+    "architecture": {
+      "digest": "662ebc158c3d4213533ec7f2babae83f4d4e981d4cc2dfde023bd49bfa7d2be3",
+      "files": {
+        "harness.json": "5f4f5765c7a11624ce234d6e635cadab40dec9eedd717ac0881dcd6af5adcd4a",
+        "instructions.md": "3acc50a8f3ef56842be79800847d28ab6d942dc593b0ca01e10a10c7221c72b1"
+      },
+      "version": "1.0.1"
+    },
+    "documentation": {
+      "digest": "d326b4393dbedd21fd756a3fc6a51dc199c0d8d3774d41416e86788983800de1",
+      "files": {
+        "harness.json": "11035b1a2f4968c763391e02faca89f3c5c6ef25db34feb648a0b62ae1666f48",
+        "instructions.md": "ce1b60228124c00a84483ea15b1b17e6a0e723691e85055f9067505ff39ab9e2"
+      },
+      "version": "1.0.1"
+    },
+    "engineering-core": {
+      "digest": "c92b6d5fa2f954ad2c54ea6d1426070036bc5ddd0ccdea6b908225c4ca0498f5",
+      "files": {
+        "agents/claude.md": "520c1b25c2624bb22c4c0616740c5b0f7fd9899bced651c444a8067eac664d7b",
+        "agents/codex.md": "e983f4c32479b5d3360a775228d06ae8894d4d3b6efa73e4053fc6395a165306",
+        "harness.json": "91c575187db89bff7fa41ace1749224f8cbd752d5ec0effa1e6ba2aa744ff48b",
+        "instructions.md": "6c45706b9bbb128355a48b4a374980c9ae7ead7eda4b166f28a35e0e69bf2aca",
+        "verification.md": "66933bbb9c17123be093c9908ef05c5901b53005b7aaca6f507db37ffe89e10a"
+      },
+      "version": "1.0.0"
+    },
+    "frontend": {
+      "digest": "f455eff6ecd3c89f9aade2705d8d03e68dce9a0018d658c84b234ef0152a56ab",
+      "files": {
+        "harness.json": "e3264f1bcb872a43b278bcd93d531425c50d64267ce3e9a0879d18b9b326bb5c",
+        "instructions.md": "62b759dd3b5c83310c059880e925c23e044275f59283f153a041f02e476d4692"
+      },
+      "version": "1.0.1"
+    },
+    "git": {
+      "digest": "4442435f3576b072888643e0e7dc44461f99ca9cce626ecd5cc3bef3c2c70045",
+      "files": {
+        "harness.json": "5b262289f1560617cdaea95a499a7831482e57acff494ae6d3b8fedc36eaebef",
+        "instructions.md": "367b2a54614a941541c9ff9565efa1bba7703c13dfe1bde02348b17f88ef3c65"
+      },
+      "version": "1.0.1"
+    },
+    "node": {
+      "digest": "84da372c5903979cc65505df6296f52698153c5dcdfbff92f798eb469e7ea173",
+      "files": {
+        "harness.json": "c4b6ee1bc7c5b6f2941752c09be66b7b15d54c357cd65e1b818ead464c40688b",
+        "instructions.md": "781dd4b0b9f500ef16363642b78b47e4047b9ebc4c6c3fec73b45393ca014ff3"
+      },
+      "version": "1.0.1"
+    },
+    "python": {
+      "digest": "f1c4f26ac2ea44b0a92a98485c98d3b6efec59f28428dd8952fe732c51cc39ac",
+      "files": {
+        "harness.json": "48bbf122e30b0beefba81de70afa03bbd114f78364c5883cc6d20b886691c997",
+        "instructions.md": "9124d9167104d85156ccf4ead14c94b461b03d3178fc1f6396f624a9504c126e"
+      },
+      "version": "1.0.0"
+    },
+    "security": {
+      "digest": "5c0a2ee3390ffba2a43c851f6d34ab77ca7bad4ab7d5a293d83acf8d1cb3ca44",
+      "files": {
+        "harness.json": "e99942e8d92bf1b3686949b2e8dd81d692140d3f74e8c6fa9c7d799f13db3ff5",
+        "instructions.md": "ee98d157eb77a60bffa532fdd124d7a0201e4f9b92a771dac69c028bf19624c4"
+      },
+      "version": "1.1.0"
+    },
+    "testing": {
+      "digest": "ed376eec65a31c2d54e109e3c2d73b6c26b005a4223da58998a163509a6ab46b",
+      "files": {
+        "harness.json": "8ff0afa2471b5b5cea47bf0a7e5b0e32461648666276106808a01bb807c47b96",
+        "instructions.md": "e8787dde2eda95fd95979d1434e5a1536a2cae5d8fafcd132fb64241c6a138ef"
+      },
+      "version": "1.0.1"
+    }
+  },
+  "schemaVersion": 1
+}

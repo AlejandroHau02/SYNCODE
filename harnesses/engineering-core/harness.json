@@ -1,0 +1,36 @@
+{
+  "schemaVersion": 1,
+  "id": "engineering-core",
+  "version": "1.0.0",
+  "title": "Engineering Core",
+  "description": "Global engineering principles and the harness verification protocol shared by every agent.",
+  "layer": "global",
+  "appliesWhen": null,
+  "requires": {},
+  "conflicts": [],
+  "compatibility": {
+    "syncode": ">=0.5.0 <1.0.0",
+    "agents": [
+      "claude",
+      "codex"
+    ]
+  },
+  "instructions": [
+    "instructions.md",
+    "verification.md"
+  ],
+  "agentInstructions": {
+    "claude": "agents/claude.md",
+    "codex": "agents/codex.md"
+  },
+  "skills": [],
+  "checks": [],
+  "params": {},
+  "tools": [
+    {
+      "name": "syncode",
+      "use": "required",
+      "purpose": "verify and gate harness evidence"
+    }
+  ]
+}

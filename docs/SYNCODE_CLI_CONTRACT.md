@@ -46,6 +46,14 @@ Los códigos son aditivos: no se renombran ni se reutilizan con otro significado
 | `operation-failed` | Otro rechazo controlado sin código específico. | Mostrar mensaje; Doctor. |
 | `interrupted` | Interrupción del usuario. | Doctor antes de continuar. |
 | `internal-error` | Fallo no previsto (posible defecto). | Doctor; reportar el defecto. |
+| `harness-invalid` | Manifiesto de harness inválido (esquema, archivos referenciados, validador desconocido). | Defecto del registro; no reintentar. |
+| `registry-integrity` | El registro de harnesses no coincide con `harnesses/REGISTRY.lock.json` (archivo añadido, eliminado o alterado) o contiene enlaces. | Revisar el cambio; regenerar el lock solo deliberadamente. |
+| `harness-unknown` | Id de harness, check o parámetro desconocido en la configuración del proyecto o en una dependencia. | Corregir `.syncode/harness.json`. |
+| `harness-conflict` | Harnesses incompatibles seleccionados a la vez, o se desactiva una dependencia requerida. | Corregir la configuración. |
+| `harness-cycle` | Ciclo en las dependencias entre harnesses. | Defecto del registro. |
+| `harness-incompatible` | Restricción de versión no satisfecha (dependencia o versión de SYNCODE). | Actualizar SYNCODE o ajustar la configuración. |
+| `policy-locked` | El proyecto intenta desactivar o rebajar una política bloqueada, o desactivar un harness que la contiene. | No es configurable por proyecto. |
+| `project-config-invalid` | `.syncode/harness.json` inválido o contradictorio. | Corregir el archivo. |
 
 ## Diagnóstico
 
@@ -162,8 +170,21 @@ Solo lectura: sin escrituras, sin red ni subprocesos. Respuesta: `schemaVersion:
   - nombres de hasta 64 caracteres y descripciones de hasta 200, sin caracteres de control, bidi ni surrogates;
   - hasta 100 entradas por carpeta y 256 KiB en total.
 - El estado instalado por cliente **no** forma parte de esta respuesta: lo informa Doctor.
+- **0.5.0 (aditivo):** `harnesses[]`, el catálogo activo, con `id`, `version`, `layer` (`global` o `domain`), `title`, `description`, `skills[]` y `checks[]` (`{id, severity, locked}`). Si el lock del registro no coincide, la respuesta es un error `registry-integrity`. Los especialistas añaden `legacy: true`. Un cliente anterior que ignore estos campos sigue funcionando.
 
 Código de salida: `0` correcto; `1` error (incluidos argumentos inválidos en modo JSON).
+
+## CLI de harnesses (`syncode.py`, 0.5.0)
+
+```powershell
+python scripts/syncode.py <harness|discover|resolve|inspect|verify|gate|trust|project|diagnose> --format json [--project DIR] [--home DIR]
+```
+
+Mismo sobre (`schemaVersion: 1`, `product`, `status`, `error`) y las mismas reglas del modo JSON. `status` vale `ok` en las consultas; en `verify`, el estado de aceptación (`accepted`, `rejected` o `incomplete`); en `gate`, el veredicto (`accepted`, `rejected`, `incomplete`, `stale`, `no-evidence` o `invalid`); en `project plan|apply|uninstall`, `planned`, `applied` o `unchanged`; en `project recover`, `recovered` o `no-pending-transaction`; `project init`, `project status` e `inspect` responden `ok`. Campos principales: `root`, `foundBy`, `summary` (`acceptance: "not-evaluated"`, `testsRun: false`, `requiredFindings`, `inventoryComplete`, `commandsDeclared`), `inspection` y `gate` (inspect); `harnesses`/`checks`/`params` (resolve), `evidence` y `evidencePath` (verify), `gate` (gate), `trust` (trust), `project` (project plan/apply/uninstall/status; en plan/apply/uninstall incluye `fingerprint` con formato `syncode-project-plan-v1:sha256:<64 hex>`, `removals`, `removed`, `keptEmpty` y `backupDir`), `created` (project init), `outcome` (project recover) y `diagnose` (diagnose). Las opciones no admiten abreviaturas.
+
+Códigos de salida: `0` correcto o aceptado; `3` verificación o gate no aceptados; `1` error. `project plan|apply|uninstall` aceptan `--expect-plan <huella>`: con una huella distinta del plan actual responden `stale-plan` sin escribir; bajo el bloqueo del proyecto el plan se reconstruye y se compara de nuevo (`stale-plan`), y una operación concurrente es `lock-busy`. `syncode.py hook stop|guard|session` no usa este contrato: implementa el protocolo de hooks de los agentes (JSON por stdin; `2` bloquea, con el motivo en stderr). `hook session` nunca bloquea: imprime contexto en stdout y sale con `0`. Un hook `stop` sin directorio de proyecto utilizable sale con `2` y un diagnóstico de configuración.
+
+La evidencia (`.syncode/evidence/latest.json`, `schemaVersion: 3`) es un documento firmado (`mac: hmac-sha256:…`) con `binding` (versión de SYNCODE, proyecto, huella de configuración, lock del registro, harnesses, descriptor del inventario con `head`, `runtime.python`, `commandsDigest` y `content` con `algorithm`, `digest`, `complete`, `consistent`), `checks[]`, `acceptance` (con `view` cuando la vista cambió durante la verificación) y `trust`. La evidencia de esquemas 1 y 2 se lee, pero el gate la considera `stale`. El gate compara todos los campos del binding. Es local: no debe versionarse ni transmitirse.
 
 ## Recuperación desde Desktop (Fase 3)
 
@@ -180,6 +201,9 @@ Respuesta: `schemaVersion: 1`, `product`, `status` (`planned`, `unchanged`, `rem
 ## Compatibilidad de esta revisión
 
 Se mantiene `schemaVersion: 1` porque los cambios son aditivos para los consumidores existentes:
+
+- Cierre de integridad de evidencias: evidencia de esquema 3 (`HEAD`, intérprete y comandos resueltos ligados; `informative.gitHead` retirado). `project recover` puede devolver `ownership-completed` u `ownership-rolled-back` en `outcome`; `project apply` tras un fallo posterior al commit responde `recovery-required`. `project` responde `stale-plan` si otra operación cambió la propiedad registrada mientras se planificaba, y `plan`, `apply` y `uninstall` con una intención de propiedad pendiente responden `transaction-pending` sin modificar nada. `project recover` añade `kept[]`: rutas cuya eliminación estaba prevista y siguen presentes; se conservan y SYNCODE deja de reclamarlas.
+- Endurecimiento de harnesses (SYNCODE-01-HARDENING): comando nuevo `inspect`, evento de hook `session`, opción `--expect-plan` en `project`, campos nuevos en `project` y evidencia de esquema 2 (archivo local, no parte del sobre JSON). Cambios de comportamiento: un hook `stop` mal configurado bloquea (`2`) en lugar de permitir; las aprobaciones de comandos anteriores deben repetirse (algoritmo 2); `trust` con un almacén ilegible responde `integrity-mismatch`.
 
 - Fase 3: comando nuevo `catalog.py --format json`, de solo lectura. Sin cambios en `sync.py` ni en Doctor.
 - Fase 2A: opción nueva `--preview` (dry-run explícito, excluyente con `--apply`/`--recover`) y campos nuevos `target` y `component` en `changes[]`. La huella no cambia.
