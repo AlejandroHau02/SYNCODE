@@ -59,7 +59,7 @@ GIT_HARDENING = ("-c", "core.fsmonitor=false", "-c", "core.untrackedCache=false"
 # and nested repositories. A Git failure in a directory with ``.git`` also
 # walks, but the inventory is marked incomplete: it is not the Git file set.
 INVENTORY_POLICY = "syncode-inventory-v3"
-DIGEST_ALGORITHM = "sha256-path-content-v2"
+DIGEST_ALGORITHM = "sha256-path-content-mode-v3"
 RULE_FILE = ".gitignore"
 MAX_LISTED = 4 * MAX_FILES
 MAX_RULE_BYTES = 1024 * 1024
@@ -573,9 +573,12 @@ def snapshot(inv: Inventory) -> Snapshot:
                             break
                         file_hash.update(block)
                     info = os.fstat(handle.fileno())
-                stats[relative] = (info.st_mtime_ns, info.st_size)
-                token = file_hash.hexdigest()
-                hashes[relative] = (token, size)
+                # The executable bit is content on POSIX (Git records it, and a
+                # project command's result can depend on it).
+                executable = os.name == "posix" and bool(info.st_mode & 0o111)
+                stats[relative] = (info.st_mtime_ns, info.st_size, executable)
+                hashes[relative] = (file_hash.hexdigest(), size)
+                token = file_hash.hexdigest() + (":x" if executable else "")
             except OSError:
                 complete = False
                 problems.append(f"{relative}: unreadable")
@@ -631,6 +634,23 @@ class Context:
             if self.observations is not None:
                 self.observations.append(relative)
         return ok
+
+    def data(self, relative: str, max_bytes: int = DEFAULT_MAX_FILE_BYTES) -> bytes | None:
+        """Exact bytes bound to the snapshot, or None (oversized, unreadable, changed)."""
+        path = self.root / relative
+        try:
+            if is_link_or_reparse(path) or not _inside(path, self.root):
+                raise OSError("link")
+            with _open_nofollow(path) as handle:
+                raw = handle.read(max_bytes + 1)
+        except OSError:
+            self._problems[relative] = "unreadable"
+            return None
+        if len(raw) > max_bytes:
+            if self._bound(relative, None, len(raw)):
+                self._problems[relative] = f"larger than {max_bytes} bytes"
+            return None
+        return raw if self._bound(relative, hashlib.sha256(raw).hexdigest(), len(raw)) else None
 
     def text(self, relative: str, max_bytes: int = DEFAULT_MAX_FILE_BYTES) -> str | None:
         """Decoded text, or None for binary, oversized, unreadable or changed files."""
@@ -894,14 +914,16 @@ def check_python_syntax(ctx: Context) -> Result:
         return Result("error", f"{len(files)} Python files exceed maxFiles={limit}")
     errors, unread = [], []
     for relative in files:
-        text = ctx.text(relative)
-        if text is None:
+        source = ctx.data(relative)
+        if source is None:
             problem = ctx.problem(relative) or "unreadable"
             (unread if _unreadable(problem) else errors).append(f"{relative}: {problem}")
             continue
         try:
-            # compile() parses and generates bytecode; it never executes the module.
-            compile(text, relative, "exec", dont_inherit=True)
+            # The exact bytes, as CPython reads a module: PEP 263 coding cookies,
+            # a UTF-8 BOM and invalid encodings are judged by the compiler, not by
+            # a lenient decode. compile() never executes the module.
+            compile(source, relative, "exec", dont_inherit=True)
         except SyntaxError as error:
             errors.append(f"{relative}:{error.lineno}: {error.msg}")
         except ValueError as error:  # e.g. NUL bytes

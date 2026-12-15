@@ -264,6 +264,47 @@ class OwnershipRecoveryTests(LifecycleCase):
         self.assertFalse((self.project / "AGENTS.md").exists())
 
 
+class ConcurrentOwnershipTests(LifecycleCase):
+    def record(self):
+        path = lifecycle.store_dir(self.home, self.project) / lifecycle.RECORD
+        return json.loads(path.read_text("utf-8"))
+
+    def test_ownership_committed_concurrently_is_never_overwritten(self):
+        # Review finding: a run that read the record before another operation
+        # committed would write its stale ownership back.
+        real = lifecycle.build_plan
+        raced = []
+
+        def plan_then_race(*args, **kwargs):
+            result = real(*args, **kwargs)
+            if not raced:
+                raced.append(True)
+                lifecycle.run(self.project, ("claude",), hooks=False, uninstall=False,
+                              apply=True, home=self.home)
+            return result
+        with mock.patch.object(lifecycle, "build_plan", plan_then_race):
+            code, doc = self.proj("apply", "--agents", "codex")
+        self.assertEqual((code, doc["error"]["code"]), (1, "stale-plan"), doc)
+        self.assertIn("CLAUDE.md", self.record()["created"])
+        code, doc = self.proj("apply", "--agents", "codex")
+        self.assertEqual(code, 0, doc)
+        self.assertTrue({"CLAUDE.md", "AGENTS.md"} <= set(self.record()["created"]))
+
+    def test_plan_never_finishes_a_pending_operation(self):
+        real = lifecycle._write_record
+
+        def fail_final(home, root, created, pending=None):
+            if pending is None:
+                raise OSError("disk full")
+            return real(home, root, created, pending)
+        with mock.patch.object(lifecycle, "_write_record", fail_final):
+            self.proj("apply", "--agents", "codex")
+        before = self.record()
+        code, doc = self.proj("plan", "--agents", "codex")
+        self.assertEqual((code, doc["error"]["code"]), (1, "transaction-pending"), doc)
+        self.assertEqual(self.record(), before)
+
+
 class BlankPreservationTests(LifecycleCase):
     def test_blank_only_file_round_trips_byte_for_byte(self):
         # Reproduction on 2e707b1: six bytes of blanks came back as an empty file.

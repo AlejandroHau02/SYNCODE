@@ -410,6 +410,10 @@ def run(root: Path, agents: tuple[str, ...], hooks: bool, uninstall: bool, apply
                                code="transaction-pending")
     record = _read_record(home, root)
     if record and record["pending"]:
+        if not apply:  # a preview never changes anything, not even to finish a recovery
+            raise TransactionError("An earlier project operation did not finish recording "
+                                   "ownership; run `syncode project recover`",
+                                   code="transaction-pending")
         _prepare_state_dir(root)
         with exclusive_home_lock(root, ensure_safe, PROJECT_SCOPE):
             _reconcile(home, root, _read_record(home, root))
@@ -438,6 +442,12 @@ def run(root: Path, agents: tuple[str, ...], hooks: bool, uninstall: bool, apply
     state = {"intent": None, "removed": []}
 
     def locked_plan():
+        # Ownership read again under the lock: a concurrent operation that
+        # committed in between must not have its record overwritten.
+        current = _read_record(home, root)
+        if (set(current["created"]) if current else set()) != created or (current and current["pending"]):
+            raise SyncodeError("Another SYNCODE operation changed this project while planning; "
+                               "nothing was written. Review the plan again.", code="stale-plan")
         rebuilt, again, _ = build_plan(root, agents, hooks, uninstall, hook_args, created)
         if fingerprint(root, agents, hooks, uninstall, hook_args, rebuilt, again) != planned:
             raise SyncodeError("Project files changed while planning; nothing was written. "

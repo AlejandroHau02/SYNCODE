@@ -170,6 +170,34 @@ class BoundInputsTests(BindingCase):
                 self.assertIn("earlier SYNCODE format", verdict["reasons"][0])
 
 
+class ValidatorFidelityTests(BindingCase):
+    """A required validator judges the bytes the way the tool it stands for does."""
+
+    def syntax(self):
+        document = self.verify()
+        return [c for c in document["checks"] if c["id"] == "python.syntax"][0]
+
+    def test_python_source_cpython_rejects_is_not_passed(self):
+        (self.project / "bad.py").write_bytes(b'x = "\xff"\n')  # invalid UTF-8, no cookie
+        commit_all(self.project, "bad")
+        self.assertEqual(self.syntax()["status"], "failed")
+
+    def test_encodings_cpython_accepts_are_passed(self):
+        (self.project / "bom.py").write_bytes(b"\xef\xbb\xbfx = 1\n")
+        (self.project / "latin.py").write_bytes(b"# -*- coding: latin-1 -*-\nx = '\xe9'\n")
+        commit_all(self.project, "encodings")
+        self.assertEqual(self.syntax()["status"], "passed", self.syntax())
+
+    @unittest.skipUnless(os.name == "posix", "the executable bit is POSIX state")
+    def test_executable_bit_is_bound(self):
+        write(self.project, "run.sh", "#!/bin/sh\necho ok\n")
+        commit_all(self.project, "script")
+        self.record(self.verify())
+        self.assertEqual(self.gate()["verdict"], "accepted")
+        os.chmod(self.project / "run.sh", 0o755)
+        self.assertEqual(self.gate()["verdict"], "stale")
+
+
 class ApprovedResolutionTests(BindingCase):
     """RV-04: the executable approved and bound is the one that runs."""
 

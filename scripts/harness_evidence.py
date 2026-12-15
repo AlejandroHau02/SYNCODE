@@ -280,7 +280,7 @@ def gate(home: Path, current_binding: dict) -> dict:
 
     Only evidence bound to one consistent view of a complete inventory, under
     the same configuration, registry, harnesses, inventory policy and rules,
-    and to the same content, is current. HEAD is informative (see binding).
+    and to the same content and HEAD commit, is current: every bound field is compared.
     """
     root = Path(current_binding["projectRoot"])
     document, problem = read_evidence(home, root)
