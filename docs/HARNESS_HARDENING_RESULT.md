@@ -314,4 +314,13 @@ Script independiente con homes y proyectos temporales:
 | Ciclo de vida, proyecto y transacciones | 72 pruebas OK (2 omitidas) más las nuevas |
 | L1 local | Lock vigente; validadores integrados correctos; `incomplete` solo por comandos `blocked` (esperado) |
 | Suite local (Windows 11, Python 3.12) | 495 pruebas OK, 11 omitidas |
-| CI y self-hosting sobre el SHA publicado | Ver «CI» más abajo |
+| CI sobre `5368aced51379888471e458f2f95e3d6874fa1f9` (push y pull_request) | Ubuntu: 495 OK, 9 omitidas. Windows: 495 OK, 3 omitidas. Las 8 `FailedIntentTests` pasan en ambos. Self-hosting `ACCEPTED` (7 checks obligatorios) y gate `ACCEPTED` en ambos. Desktop correcto |
+| Commit posterior (solo este documento) | Su propia CI se indica en el PR |
+
+No se modificaron pruebas existentes ni se debilitó ningún control.
+
+### Veredicto
+
+RG-01 está cerrado y no queda ningún P0, P1 ni P2 abierto. El release gate ya había dado GO a la integridad del núcleo.
+
+**GO** para la fusión en cuanto a código. Queda pendiente, a cargo del propietario, la E2E nativa de los hooks con perfiles autenticados, que se evalúa por separado. La decisión de fusión corresponde al propietario.
