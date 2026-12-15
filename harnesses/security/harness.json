@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
   "id": "security",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "title": "Security baseline",
   "description": "Secrets hygiene and untrusted-input handling; its validators are locked.",
   "layer": "global",
@@ -30,7 +30,7 @@
       "builtin": "secrets-scan",
       "severity": "required",
       "locked": true,
-      "description": "No high-confidence credential patterns (private keys, cloud and platform tokens) in project files."
+      "description": "Heuristic: no high-confidence credential patterns (private keys, cloud and platform tokens) in any non-binary project file, scanned completely. Binary files are skipped by policy; unreadable files make it an error; 'syncode: allow-secret' counts only in committed content."
     },
     {
       "id": "security.env-files",
@@ -40,8 +40,6 @@
       "description": "No .env files are tracked or left unignored (.env.example and similar templates are allowed)."
     }
   ],
-  "params": {
-    "maxFileBytes": 1048576
-  },
+  "params": {},
   "tools": []
 }

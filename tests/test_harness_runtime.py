@@ -9,7 +9,7 @@ import sys as _sys
 from pathlib import Path as _Path
 
 _sys.path.insert(0, str(_Path(__file__).resolve().parent))
-from harness_support import HarnessCase, config, git_available, python_command, write
+from harness_support import HarnessCase, commit_all, config, git_available, python_command, write
 
 import harness_runtime as runtime
 from harness_runtime import acceptance
@@ -199,12 +199,21 @@ class ValidatorTests(HarnessCase):
         self.assertEqual(check["details"], ["settings.py:1: aws-access-key-id"])
         self.assertNotIn(FAKE_KEY, json.dumps(document))
 
-    def test_suppressed_secret_is_reported(self):
+    def test_suppression_counts_only_in_committed_content(self):
+        # HD-10: a suppression must be attributable to a reviewed commit; an
+        # agent adding the marker next to a live credential does not pass.
+        self.git_init()
         self.baseline()
         write(self.project, "fixture.py", f"KEY = '{FAKE_KEY}'  # syncode: allow-secret\n")
         check = self.checks(self.verify())["security.secrets"]
+        self.assertEqual(check["status"], "failed")
+        self.assertIn("suppression not honoured", check["details"][0])
+        commit_all(self.project)
+        check = self.checks(self.verify())["security.secrets"]
         self.assertEqual(check["status"], "passed")
         self.assertIn("1 suppressed", check["summary"])
+        self.assertEqual(check["details"], ["fixture.py:1: aws-access-key-id "
+                                            "(suppressed in committed content)"])
 
     def test_env_file_and_conflict_markers(self):
         self.baseline()
@@ -263,7 +272,9 @@ class ValidatorTests(HarnessCase):
                         "run": python_command("open('generated.txt', 'w').write('x')")}])
         document = self.verify()
         self.assertEqual(document["acceptance"]["state"], "incomplete")
-        self.assertIn("changed while verifying", document["acceptance"]["reason"])
+        self.assertIn("changed during verification", document["acceptance"]["reason"])
+        self.assertEqual(document["acceptance"]["view"], "inconsistent")
+        self.assertFalse(document["binding"]["content"]["consistent"])
 
     def test_disabled_check_is_skipped_not_passed(self):
         self.baseline()

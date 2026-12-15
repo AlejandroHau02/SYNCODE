@@ -23,6 +23,7 @@ import secrets
 import tempfile
 
 from cli_contract import SyncodeError
+from harness_checks import EVIDENCE_GITIGNORE
 from path_safety import is_link_or_reparse
 from sync import ensure_safe
 
@@ -33,6 +34,9 @@ EVIDENCE_DIR = ".syncode/evidence"
 EVIDENCE_FILE = "latest.json"
 MAX_STATE_BYTES = 1024 * 1024
 MAX_EVIDENCE_BYTES = 4 * 1024 * 1024
+# Version 2 binds the inventory policy, the honoured exclusion rules and the
+# consistency of the validated view; version 1 records cannot prove them.
+EVIDENCE_SCHEMA = 2
 
 
 def _canonical(value) -> bytes:
@@ -176,7 +180,7 @@ def write_evidence(home: Path, root: Path, document: dict) -> Path:
     ignore = directory / ".gitignore"
     ensure_safe(ignore, root)
     if not ignore.exists():
-        _atomic_write(ignore, root, b"# SYNCODE evidence is local and never committed\n*\n", 0o644)
+        _atomic_write(ignore, root, EVIDENCE_GITIGNORE.encode("ascii"), 0o644)
     path = directory / EVIDENCE_FILE
     _atomic_write(path, root, (json.dumps(signed, indent=2, sort_keys=True) + "\n").encode("utf-8"),
                   0o644)
@@ -200,7 +204,8 @@ def read_evidence(home: Path, root: Path) -> tuple[dict | None, str | None]:
     except (UnicodeError, ValueError):
         return None, "evidence is not valid JSON (corrupt or truncated)"
     if (not isinstance(document, dict) or document.get("kind") != "harness-evidence"
-            or document.get("schemaVersion") != 1 or not isinstance(document.get("mac"), str)
+            or document.get("schemaVersion") not in (1, EVIDENCE_SCHEMA)
+            or not isinstance(document.get("mac"), str)
             or not isinstance(document.get("binding"), dict)
             or not isinstance(document.get("acceptance"), dict)):
         return None, "evidence has an unexpected structure"
@@ -217,7 +222,12 @@ def read_evidence(home: Path, root: Path) -> tuple[dict | None, str | None]:
 
 
 def gate(home: Path, current_binding: dict) -> dict:
-    """Compare recorded evidence with the current project state."""
+    """Compare recorded evidence with the current project state.
+
+    Only evidence bound to one consistent view of a complete inventory, under
+    the same configuration, registry, harnesses, inventory policy and rules,
+    and to the same content, is current. HEAD is informative (see binding).
+    """
     root = Path(current_binding["projectRoot"])
     document, problem = read_evidence(home, root)
     if problem:
@@ -226,20 +236,30 @@ def gate(home: Path, current_binding: dict) -> dict:
         return {"verdict": "no-evidence",
                 "reasons": ["no recorded verification: run `syncode verify --project .`"]}
     recorded = document["binding"]
-    reasons = []
     if recorded.get("project") != current_binding["binding"]["project"]:
         return {"verdict": "invalid", "reasons": ["evidence belongs to another project directory"]}
+    if document.get("schemaVersion") != EVIDENCE_SCHEMA:
+        return {"verdict": "stale", "recorded": document["acceptance"],
+                "reasons": ["evidence was recorded by an earlier SYNCODE format that does not bind "
+                            "the inventory rules and the validated view; run verify again"]}
     expected = current_binding["binding"]
+    reasons = []
     labels = {"syncodeVersion": "SYNCODE version", "configDigest": "project configuration",
-              "registryLock": "harness registry", "harnesses": "applied harnesses"}
+              "registryLock": "harness registry", "harnesses": "applied harnesses",
+              "inventory": "inventory policy, exclusion rules or coverage"}
     for key, label in labels.items():
         if recorded.get(key) != expected.get(key):
             reasons.append(f"{label} changed since verification")
     content = recorded.get("content") or {}
+    if content.get("consistent") is not True:
+        reasons.append("the recorded verification saw the project change while it ran; it "
+                       "describes no single state")
     if content.get("digest") != expected["content"]["digest"]:
         reasons.append("project files changed since verification")
     if not expected["content"].get("complete", False):
-        reasons.append("current project state could not be fully digested")
+        problems = expected["content"].get("problems") or []
+        reasons.append("current project state could not be fully identified"
+                       + (": " + "; ".join(problems[:3]) if problems else ""))
     if reasons:
         return {"verdict": "stale", "reasons": reasons, "recorded": document["acceptance"]}
     state = document["acceptance"].get("state")

@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
   "id": "architecture",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "title": "Architecture",
   "description": "Plans and decision records for changes to boundaries, contracts and schemas.",
   "layer": "global",
@@ -31,7 +31,7 @@
       "builtin": "decision-records",
       "severity": "advisory",
       "locked": false,
-      "description": "Architecture decision records are present (ADR files or docs/adr, docs/decisions)."
+      "description": "Presence only: ADR files or docs/adr, docs/decisions exist (their content is not evaluated)."
     }
   ],
   "params": {},

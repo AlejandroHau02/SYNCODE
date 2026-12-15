@@ -52,11 +52,7 @@ def _home(args) -> Path:
 
 
 def _current_binding(root: Path) -> tuple[dict, runtime.Facts, runtime.Resolution]:
-    facts, resolution = runtime.load(root)
-    from harness_checks import state_digest
-    state = state_digest(facts.inventory)
-    return ({"projectRoot": str(root), "binding": runtime.binding(facts, resolution, state)},
-            facts, resolution)
+    return runtime.current_binding(root)
 
 
 def _print_checks(checks: list[dict]) -> None:
@@ -268,17 +264,26 @@ def _hook_payload() -> dict:
     return data if isinstance(data, dict) else {}
 
 
-def _hook_project(payload: dict) -> Path | None:
-    candidate = os.environ.get("CLAUDE_PROJECT_DIR") or payload.get("cwd")
-    if not isinstance(candidate, str) or not candidate:
-        return None
+def _hook_project(payload: dict, args) -> tuple[Path | None, str | None]:
+    """(root, problem). Hooks installed by this version carry ``--project``.
+
+    The installed project is the scope: a session in a subdirectory, or a
+    payload ``cwd`` elsewhere, gates that project. Hooks written by an earlier
+    version have no ``--project`` and fall back to CLAUDE_PROJECT_DIR / cwd.
+    """
+    configured = getattr(args, "project", None)
+    candidate = configured or os.environ.get("CLAUDE_PROJECT_DIR") or payload.get("cwd")
+    if not isinstance(candidate, (str, Path)) or not str(candidate):
+        return None, "the hook has no project directory (reinstall with `project apply --hooks`)"
     try:
-        root = Path(candidate).resolve()
+        root = Path(candidate).expanduser().resolve()
     except OSError:
-        return None
+        root = None
+    if root is None or not root.is_dir():
+        return None, f"the hook's project directory is unavailable: {candidate}"
     # The hook only runs where `project apply --hooks` installed it, so the
     # project opted in: a missing .syncode/harness.json must not disable the gate.
-    return root if root.is_dir() else None
+    return root, None
 
 
 def hook_stop(args) -> int:
@@ -287,13 +292,18 @@ def hook_stop(args) -> int:
     The hook is installed per project, so every project it runs in is gated,
     with or without .syncode/harness.json. Rejected or incomplete *current*
     evidence lets the agent stop: it has verified and must report the result;
-    a hook cannot force a green build. Missing, stale or invalid evidence
-    blocks once per stop cycle (``stop_hook_active``).
+    a hook cannot force a green build. Missing, stale (including a view that
+    changed while verifying) or invalid evidence, and a hook that cannot
+    evaluate the project, block once per stop cycle (``stop_hook_active``).
     """
     payload = _hook_payload()
-    root = _hook_project(payload)
-    if root is None or payload.get("stop_hook_active") is True:
+    if payload.get("stop_hook_active") is True:
         return 0
+    root, problem = _hook_project(payload, args)
+    if root is None:
+        diagnostic(f"SYNCODE gate is misconfigured: {problem}. Report this to the user; "
+                   "`syncode project status` shows the installed hooks.")
+        return 2
     try:
         current, _, _ = _current_binding(root)
         result = evidence.gate(_home(args), current)

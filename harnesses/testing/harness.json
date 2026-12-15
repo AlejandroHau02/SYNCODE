@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
   "id": "testing",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "title": "Testing",
   "description": "Test evidence: declared test commands that run under explicit user approval.",
   "layer": "global",
@@ -28,7 +28,7 @@
       "builtin": "test-commands-declared",
       "severity": "required",
       "locked": false,
-      "description": "The project declares at least one test command in .syncode/harness.json."
+      "description": "Declaration only: the project declares at least one test command in .syncode/harness.json (running it is the command's own check)."
     }
   ],
   "params": {},

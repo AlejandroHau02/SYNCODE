@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
   "id": "node",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "title": "Node.js",
   "description": "Node.js projects: valid package.json and a real test script.",
   "layer": "domain",
@@ -40,7 +40,7 @@
       "builtin": "node-test-script",
       "severity": "advisory",
       "locked": false,
-      "description": "package.json defines a test script other than the npm placeholder."
+      "description": "Structure only: package.json defines a test script other than the npm placeholder (it is not run)."
     }
   ],
   "params": {},

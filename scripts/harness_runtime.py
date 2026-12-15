@@ -25,8 +25,7 @@ import re
 
 from cli_contract import SyncodeError
 from harness_checks import (
-    BUILTIN_NAMES, Context, Inventory, git_head, inventory, run_builtin, run_command,
-    state_digest,
+    BUILTIN_NAMES, Context, Inventory, git_head, inventory, run_builtin, run_command, snapshot,
 )
 from harness_registry import (
     HARNESS_DIR, ID_RE, PARAM_RE, SYNCODE_VERSION, Harness, Registry, load_registry,
@@ -63,7 +62,12 @@ class Facts:
         return {
             "root": str(self.root), "git": self.inventory.git,
             "inventory": {"source": self.inventory.source, "files": len(self.inventory.files),
-                          "complete": self.inventory.complete, "note": self.inventory.note},
+                          "links": len(self.inventory.links),
+                          "complete": self.inventory.complete, "note": self.inventory.note,
+                          "policy": self.inventory.descriptor()["policy"],
+                          "ruleFiles": len(self.inventory.rules),
+                          "problems": list(self.inventory.problems),
+                          "excluded": dict(self.inventory.excluded)},
             "markers": list(self.markers), "extensions": dict(self.extensions),
             "projectConfig": self.has_config,
         }
@@ -418,6 +422,9 @@ def acceptance(results: list[dict]) -> dict:
             "reason": f"{len(passed)} required check(s) passed"}
 
 
+EVIDENCE_SCHEMA = 2
+
+
 def load(root: Path, registry_root: Path = HARNESS_DIR) -> tuple[Facts, Resolution]:
     registry = load_registry(registry_root, BUILTIN_NAMES)
     facts = discover(root)
@@ -426,21 +433,62 @@ def load(root: Path, registry_root: Path = HARNESS_DIR) -> tuple[Facts, Resoluti
 
 
 def binding(facts: Facts, resolution: Resolution, state: dict) -> dict:
-    """What the evidence is bound to; gate recomputes and compares it."""
+    """What the evidence is bound to; gate recomputes and compares it.
+
+    HEAD is deliberately absent: evidence certifies the working-tree content
+    under the recorded inventory policy and rules, so history-only changes
+    (a commit of the same tree) keep it current. Returning to identical
+    content, configuration, registry and rules makes it current again.
+    """
     return {
         "syncodeVersion": SYNCODE_VERSION,
         "project": os.path.normcase(str(facts.root)),
         "configDigest": resolution.config.digest,
         "registryLock": resolution.registry.lock_digest,
         "harnesses": resolution.harness_binding(),
+        "inventory": facts.inventory.descriptor(),
         "content": state,
     }
 
 
+def current_binding(root: Path, registry_root: Path = HARNESS_DIR) -> tuple[dict, Facts, Resolution]:
+    facts, resolution = load(root, registry_root)
+    state = dict(snapshot(facts.inventory).summary(), consistent=True)
+    return ({"projectRoot": str(root), "binding": binding(facts, resolution, state)},
+            facts, resolution)
+
+
+def _differences(start: dict, end: dict) -> list[str]:
+    labels = {"configDigest": "project configuration", "registryLock": "harness registry",
+              "harnesses": "applied harnesses", "inventory": "inventory or exclusion rules",
+              "syncodeVersion": "SYNCODE version", "project": "project root"}
+    reasons = [f"{label} changed" for key, label in labels.items() if start.get(key) != end.get(key)]
+    if start["content"]["digest"] != end["content"]["digest"]:
+        reasons.append("project files changed")
+    return reasons
+
+
 def verify(facts: Facts, resolution: Resolution, commands_approved: bool,
-           run_commands: bool = True) -> dict:
-    """Run validators; return the (unsigned) evidence document."""
-    before = state_digest(facts.inventory)
+           run_commands: bool = True, registry_root: Path = HARNESS_DIR) -> dict:
+    """Run validators against one identified view; return the (unsigned) evidence.
+
+    1. ``start``: a snapshot of the inventory resolved by ``load``; every byte a
+       builtin validator reads is checked against it (see Context).
+    2. Validators and approved commands run.
+    3. ``end``: registry, configuration, inventory, rules and content are loaded
+       again and compared with ``start``, including per-file modification times
+       (content rewritten and restored during the run is detected).
+    Any observed difference makes the verification indeterminate: ``incomplete``
+    with ``view: inconsistent`` and ``content.consistent: false``, which the gate
+    never treats as current evidence, whatever the checks said.
+
+    Project commands read the live tree. SYNCODE observes it before and after;
+    a same-privilege process that rewrites files and restores both bytes and
+    timestamps between those observations is outside this guarantee.
+    """
+    start = snapshot(facts.inventory)
+    start_binding = binding(facts, resolution, dict(start.summary(), consistent=True))
+    observations: list[str] = []
     results = []
     for check in resolution.checks:
         entry = {"id": check.id, "harness": check.harness, "severity": check.severity,
@@ -460,7 +508,8 @@ def verify(facts: Facts, resolution: Resolution, commands_approved: bool,
         else:
             ctx = Context(facts.root, facts.inventory,
                           resolution.params.get(check.harness, {}),
-                          [dict(c) for c in resolution.config.commands])
+                          [dict(c) for c in resolution.config.commands],
+                          snapshot=start, observations=observations)
             result = run_builtin(check.builtin, ctx)
             result_status, summary, details = result.status, result.summary, result.details
         if result_status == "skipped" and check.severity == "required" and check.command is not None:
@@ -468,22 +517,39 @@ def verify(facts: Facts, resolution: Resolution, commands_approved: bool,
             result_status = "blocked"
         entry.update(status=result_status, summary=summary, details=details)
         results.append(entry)
-    after_inventory = inventory(facts.root)
-    after = state_digest(after_inventory)
+    view: list[str] = []
+    if observations:
+        view.append(f"{len(set(observations))} file(s) changed while validators read them: "
+                    + ", ".join(sorted(set(observations))[:5]))
+    try:
+        end_facts, end_resolution = load(facts.root, registry_root)
+        end = snapshot(end_facts.inventory)
+        view += _differences(start_binding,
+                             binding(end_facts, end_resolution, dict(end.summary(), consistent=True)))
+        rewritten = sorted(p for p, stat in start.stats.items()
+                           if p in end.stats and end.stats[p] != stat)
+        if rewritten and start.digest == end.digest:
+            view.append(f"{len(rewritten)} file(s) were rewritten during verification "
+                        "(content restored): " + ", ".join(rewritten[:5]))
+    except (OSError, ValueError) as error:
+        view.append(f"the project could not be loaded again after verifying: {error}")
     verdict = acceptance(results)
-    if after["digest"] != before["digest"] and verdict["state"] == "accepted":
+    if view:
+        verdict = {"state": "incomplete", "failed": verdict["failed"],
+                   "unresolved": verdict["unresolved"], "view": "inconsistent",
+                   "observed": verdict["state"],
+                   "reason": "the project changed during verification, so the results do not "
+                             "describe one state (" + "; ".join(view) + "); rerun verify "
+                             "without concurrent edits and ignore generated files"}
+    elif not start.complete and verdict["state"] == "accepted":
         verdict = {"state": "incomplete", "failed": [], "unresolved": [],
-                   "reason": "project files changed while verifying; the validated state is "
-                             "ambiguous (ignore generated files or rerun)"}
-    if not after["complete"] and verdict["state"] == "accepted":
-        verdict = {"state": "incomplete", "failed": [], "unresolved": [],
-                   "reason": "the project state could not be fully digested"}
+                   "reason": "the project inventory is incomplete: " + "; ".join(start.problems[:3])}
+    verdict.setdefault("view", "consistent")
     return {
-        "schemaVersion": 1, "product": "SYNCODE", "kind": "harness-evidence",
+        "schemaVersion": EVIDENCE_SCHEMA, "product": "SYNCODE", "kind": "harness-evidence",
         "createdAt": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-        "binding": binding(facts, resolution, after),
-        "gitHead": git_head(facts.root),
-        "stateBefore": before["digest"],
+        "binding": binding(facts, resolution, dict(start.summary(), consistent=not view)),
+        "informative": {"gitHead": git_head(facts.root)},
         "harnesses": resolution.explain()["harnesses"],
         "checks": results,
         "acceptance": verdict,

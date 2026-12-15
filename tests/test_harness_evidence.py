@@ -192,9 +192,25 @@ class StopHookTests(EvidenceCase):
         (self.project / ".syncode" / "harness.json").unlink()
         self.assertEqual(self.hook({}), 2)
 
-    def test_malformed_hook_input_does_not_crash(self):
-        code, _ = self.cli("hook", "stop", "--home", str(self.home), stdin="not json")
-        self.assertEqual(code, 0)
+    def test_malformed_hook_input_is_an_explicit_failure_not_a_crash(self):
+        # HD-06: without a usable project the hook used to exit 0 (fail open).
+        from unittest.mock import patch
+        import syncode
+        messages = []
+        with patch.object(syncode, "diagnostic", messages.append):
+            code, _ = self.cli("hook", "stop", "--home", str(self.home), stdin="not json")
+        self.assertEqual(code, 2)
+        self.assertIn("misconfigured", messages[0])
+
+    def test_installed_project_scope_wins_over_the_session_directory(self):
+        # A session in a subdirectory (or any payload cwd) gates the installed project.
+        (self.project / "sub").mkdir()
+        payload = json.dumps({"cwd": str(self.project / "sub"), "stop_hook_active": False})
+        args = ("hook", "stop", "--project", str(self.project), "--home", str(self.home))
+        self.assertEqual(self.cli(*args, stdin=payload)[0], 2)
+        self.approve()
+        self.verify()
+        self.assertEqual(self.cli(*args, stdin=payload)[0], 0)
 
 
 class GuardHookTests(EvidenceCase):

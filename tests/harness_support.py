@@ -32,6 +32,21 @@ def git_available() -> bool:
     return shutil.which("git") is not None
 
 
+GIT_IDENTITY = ("-c", "user.name=SYNCODE tests", "-c", "user.email=tests@syncode.invalid",
+                "-c", "commit.gpgsign=false", "-c", "core.autocrlf=false")
+
+
+def git(root: Path, *args: str) -> str:
+    """Run Git in a synthetic repository with a fixed, isolated identity."""
+    return subprocess.run(["git", *GIT_IDENTITY, *args], cwd=root, check=True,
+                          capture_output=True, text=True).stdout
+
+
+def commit_all(root: Path, message: str = "snapshot") -> None:
+    git(root, "add", "-A")
+    git(root, "commit", "-q", "--allow-empty", "--no-verify", "-m", message)
+
+
 def write(root: Path, relative: str, text: str) -> Path:
     path = root / relative
     path.parent.mkdir(parents=True, exist_ok=True)

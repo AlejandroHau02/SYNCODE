@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
   "id": "documentation",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "title": "Documentation",
   "description": "README and agent instructions consistent with behavior.",
   "layer": "global",
@@ -28,14 +28,14 @@
       "builtin": "readme-present",
       "severity": "advisory",
       "locked": false,
-      "description": "A README file exists at the project root."
+      "description": "Presence only: a README file exists at the project root."
     },
     {
       "id": "docs.agent-instructions",
       "builtin": "agent-instructions-present",
       "severity": "advisory",
       "locked": false,
-      "description": "AGENTS.md or CLAUDE.md exists at the project root."
+      "description": "Presence only: AGENTS.md or CLAUDE.md exists at the project root."
     }
   ],
   "params": {},

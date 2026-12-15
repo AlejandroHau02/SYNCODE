@@ -21,6 +21,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 
 from path_safety import is_link_or_reparse
@@ -44,6 +45,35 @@ GIT_HARDENING = ("-c", "core.fsmonitor=false", "-c", "core.untrackedCache=false"
 
 
 # ------------------------------------------------------------------- inventory
+# Contract (docs/ADR-0011.md, "Inventario"): what the project state is.
+#
+# Git backend (``.git`` at the root and Git answers): every tracked file present
+# in the working tree plus every untracked file not excluded by ``.gitignore``
+# rules. Rules count only when every ``.gitignore`` Git consults is identical
+# (modulo CRLF) to its committed version in HEAD; an untracked, modified,
+# staged-only or unreadable rule file leaves the inventory incomplete, so it
+# cannot support ``accepted``. ``.git/info/exclude`` and ``core.excludesFile``
+# never apply. Untracked nested repositories, links (recorded, never followed)
+# and SYNCODE's own runtime state are excluded by policy and counted.
+#
+# Walk backend (no ``.git``): every file except pruned dependency/build folders
+# and nested repositories. A Git failure in a directory with ``.git`` also
+# walks, but the inventory is marked incomplete: it is not the Git file set.
+INVENTORY_POLICY = "syncode-inventory-v2"
+DIGEST_ALGORITHM = "sha256-path-content-v2"
+RULE_FILE = ".gitignore"
+MAX_LISTED = 4 * MAX_FILES
+MAX_RULE_BYTES = 1024 * 1024
+MAX_LINE_BYTES = 1024 * 1024
+BINARY_PROBE = 8192
+# Rule files SYNCODE writes itself, at fixed paths, with fixed content: they only
+# ignore SYNCODE's runtime state (never inventoried anyway). Trusted only when
+# their bytes are exactly these (CRLF tolerated).
+STATE_GITIGNORE = "# SYNCODE local state (never committed)\nproject.lock\ntransaction/\nevidence/\n"
+EVIDENCE_GITIGNORE = "# SYNCODE evidence is local and never committed\n*\n"
+SYNCODE_RULES = {".syncode/.gitignore": STATE_GITIGNORE.encode("ascii")}
+
+
 @dataclass(frozen=True)
 class Inventory:
     root: Path
@@ -51,7 +81,11 @@ class Inventory:
     source: str            # "git" or "walk"
     complete: bool
     note: str = ""
-    git: bool = False
+    git: bool = False      # the Git backend produced this inventory
+    links: tuple[str, ...] = ()
+    rules: tuple[tuple[str, str], ...] = ()   # (path, sha256) of honoured .gitignore files
+    problems: tuple[str, ...] = ()
+    excluded: tuple[tuple[str, int], ...] = ()
 
     def has(self, relative: str) -> bool:
         return relative in self._set
@@ -63,6 +97,19 @@ class Inventory:
             cached = frozenset(self.files)
             object.__setattr__(self, "_cached_set", cached)
         return cached
+
+    def descriptor(self) -> dict:
+        """Inventory identity bound into evidence (gate compares it).
+
+        Policy exclusion counts are informative (Facts) and deliberately not
+        bound: SYNCODE's own evidence writes and generated folders such as
+        ``__pycache__`` change them without changing the inventoried content.
+        """
+        rules = hashlib.sha256("".join(f"{p}\0{h}\n" for p, h in self.rules)
+                               .encode("utf-8", "surrogateescape")).hexdigest()
+        return {"policy": INVENTORY_POLICY, "backend": self.source, "git": self.git,
+                "complete": self.complete, "rules": rules, "ruleFiles": len(self.rules),
+                "problems": list(self.problems[:10])}
 
 
 def _excluded(relative: str) -> bool:
@@ -119,19 +166,66 @@ def resolve_executable(name: str, root: Path) -> str | None:
     return None
 
 
-def _git(root: Path, *args: str) -> subprocess.CompletedProcess | None:
+def _git_argv(root: Path) -> list[str] | None:
     git = resolve_executable("git", root)
     if git is None or (os.name == "nt" and git.lower().endswith((".bat", ".cmd"))):
         return None
+    # --work-tree pins the scanned tree to the project root (core.worktree in
+    # the repository's config cannot redirect it).
+    return [git, *GIT_HARDENING, "--work-tree", str(root)]
+
+
+def _git(root: Path, *args: str, stdin_data: bytes | None = None) -> subprocess.CompletedProcess | None:
+    argv = _git_argv(root)
+    if argv is None:
+        return None
     try:
-        # --work-tree pins the scanned tree to the project root (core.worktree
-        # in the repository's config cannot redirect it).
-        return subprocess.run([git, *GIT_HARDENING, "--work-tree", str(root), *args],
-                              cwd=root, capture_output=True,
-                              timeout=GIT_TIMEOUT, env=_git_env(), stdin=subprocess.DEVNULL,
-                              check=False)
+        return subprocess.run([*argv, *args], cwd=root, capture_output=True,
+                              input=stdin_data if stdin_data is not None else b"",
+                              timeout=GIT_TIMEOUT, env=_git_env(), check=False)
     except (OSError, subprocess.SubprocessError):
         return None
+
+
+def _git_names(root: Path, args: list[str], limit: int) -> tuple[list[str], bool] | None:
+    """NUL-separated output read incrementally: (names, truncated), None on failure.
+
+    Never holds more than ``limit`` names: Git is stopped as soon as the
+    listing exceeds it, so a huge tree cannot exhaust memory before the bound.
+    """
+    argv = _git_argv(root)
+    if argv is None:
+        return None
+    try:
+        process = subprocess.Popen([*argv, *args], cwd=root, stdin=subprocess.DEVNULL,
+                                   stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                   env=_git_env())
+    except OSError:
+        return None
+    timer = threading.Timer(GIT_TIMEOUT, process.kill)
+    timer.start()
+    names: list[bytes] = []
+    pending = b""
+    truncated = False
+    try:
+        while True:
+            chunk = process.stdout.read(1 << 16)
+            if not chunk:
+                break
+            parts = (pending + chunk).split(b"\0")
+            pending = parts.pop()
+            names.extend(parts)
+            if len(names) > limit:
+                truncated = True
+                process.kill()
+                break
+        process.stdout.close()
+        returncode = process.wait()
+    finally:
+        timer.cancel()
+    if not truncated and (returncode != 0 or pending):
+        return None
+    return [n.decode("utf-8", "surrogateescape") for n in names[:limit]], truncated
 
 
 def is_git_repository(root: Path) -> bool:
@@ -140,6 +234,7 @@ def is_git_repository(root: Path) -> bool:
 
 
 def git_head(root: Path) -> str | None:
+    """Informative only: evidence validity does not depend on HEAD (ADR-0011)."""
     if not is_git_repository(root):
         return None
     result = _git(root, "rev-parse", "--verify", "-q", "HEAD")
@@ -149,119 +244,412 @@ def git_head(root: Path) -> str | None:
     return head if re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", head) else None
 
 
-def _keep(root: Path, relative: str) -> bool:
-    if not relative or relative.endswith("/") or _excluded(relative):
+def _blob_ids(raw: bytes, algorithm: str) -> set[str]:
+    """Git blob ids of ``raw`` as stored, and with CRLF normalized to LF."""
+    ids = set()
+    for data in {raw, raw.replace(b"\r\n", b"\n")}:
+        digest = hashlib.new(algorithm)
+        digest.update(b"blob %d\0" % len(data))
+        digest.update(data)
+        ids.add(digest.hexdigest())
+    return ids
+
+
+def committed_blobs(root: Path, paths) -> dict | None:
+    """HEAD blob id per path (None when absent from HEAD); None if Git fails.
+
+    ``cat-file --batch-check`` reads objects only: no filters, no hooks, no
+    working-tree access, so repository configuration cannot run commands.
+    """
+    paths = list(paths)
+    answer = {p: None for p in paths}
+    queried = [p for p in paths if "\n" not in p and "\r" not in p]
+    if not queried:
+        return answer
+    data = "".join(f"HEAD:{p}\n" for p in queried).encode("utf-8", "surrogateescape")
+    result = _git(root, "cat-file", "--batch-check=%(objectname) %(objecttype)", stdin_data=data)
+    if result is None or result.returncode != 0:
+        return None
+    lines = result.stdout.decode("ascii", "replace").splitlines()
+    if len(lines) != len(queried):
+        return None
+    for path, line in zip(queried, lines):
+        oid, _, kind = line.partition(" ")
+        if kind == "blob" and re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", oid):
+            answer[path] = oid
+    return answer
+
+
+def matches_commit(raw: bytes, oid: str | None) -> bool:
+    if not oid:
         return False
-    path = root / relative
-    # Never follow links, including a linked parent folder (checked by
-    # resolving: the real path must stay inside the root); deleted-but-tracked
-    # paths are simply absent.
-    return not is_link_or_reparse(path) and path.is_file() and _inside(path, root)
+    return oid in _blob_ids(raw, "sha1" if len(oid) == 40 else "sha256")
+
+
+def _read_limited(path: Path, limit: int) -> bytes | None:
+    """At most ``limit`` bytes; None when larger. Never follows a final link."""
+    with _open_nofollow(path) as handle:
+        raw = handle.read(limit + 1)
+    return raw if len(raw) <= limit else None
+
+
+def _open_nofollow(path: Path):
+    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    return os.fdopen(os.open(path, flags), "rb")
+
+
+def _exclusion_rules(root: Path, listed: list[str]) -> tuple[tuple, list[str]]:
+    """Every ``.gitignore`` Git consulted, and whether HEAD vouches for it.
+
+    Git reads the rule file of every directory it enters. Those files are
+    tracked or untracked-visible (both in ``listed``) or ignored, possibly by
+    themselves: an ignored listing restricted to rule files with
+    ``--directory`` names exactly those Git read (ignored directories are
+    collapsed and never entered, so rules inside them are never consulted).
+    """
+    candidates = {n for n in listed if n.rsplit("/", 1)[-1] == RULE_FILE}
+    ignored = _git_names(root, ["ls-files", "-z", "--others", "--ignored", "--directory",
+                                "--exclude-per-directory=" + RULE_FILE, "--",
+                                RULE_FILE, ":(glob)**/" + RULE_FILE], MAX_LISTED)
+    if ignored is None or ignored[1]:
+        return (), ["could not enumerate the .gitignore files Git consulted"]
+    candidates |= {n for n in ignored[0]
+                   if not n.endswith("/") and n.rsplit("/", 1)[-1] == RULE_FILE}
+    untrusted: list[str] = []
+    contents: dict[str, bytes] = {}
+    # A rule file inside SYNCODE's excluded runtime state (the evidence folder)
+    # can only affect paths that are never inventoried: it is not a rule source.
+    for relative in sorted(c for c in candidates if not _excluded(c)):
+        path = root / relative
+        if not path.exists() and not is_link_or_reparse(path):
+            continue  # a deleted rule file is not consulted (more files, never fewer)
+        try:
+            if is_link_or_reparse(path) or not path.is_file() or not _inside(path, root):
+                raise OSError("not a regular file inside the project")
+            raw = _read_limited(path, MAX_RULE_BYTES)
+        except OSError:
+            raw = None
+        if raw is None:
+            untrusted.append(f"{relative} (unreadable, linked or too large)")
+        else:
+            contents[relative] = raw
+    heads = committed_blobs(root, contents) if contents else {}
+    if heads is None:
+        return (), ["could not compare .gitignore files with HEAD"]
+    rules = []
+    for relative, raw in contents.items():
+        if (matches_commit(raw, heads.get(relative))
+                or raw.replace(b"\r\n", b"\n") == SYNCODE_RULES.get(relative)):
+            rules.append((relative, hashlib.sha256(raw).hexdigest()))
+        else:
+            untrusted.append(relative)
+    problems = []
+    if untrusted:
+        shown = ", ".join(sorted(untrusted)[:5]) + (f" (+{len(untrusted) - 5})" if len(untrusted) > 5 else "")
+        problems.append("exclusion rules not committed in HEAD (untracked, modified or staged "
+                        f".gitignore can hide files): {shown}; commit or remove them")
+    return tuple(sorted(rules)), problems
+
+
+def _classify(root: Path, names) -> tuple[list[str], list[str], dict]:
+    files, links, excluded = [], [], {}
+
+    def skip(reason):
+        excluded[reason] = excluded.get(reason, 0) + 1
+
+    for relative in names:
+        if not relative:
+            continue
+        if relative.endswith("/"):
+            skip("nested-repository")  # Git lists untracked nested repositories as "dir/"
+            continue
+        if _excluded(relative):
+            continue  # SYNCODE runtime state: never part of the project state
+        path = root / relative
+        if is_link_or_reparse(path):
+            links.append(relative)  # recorded (target digested), never followed
+        elif path.is_file():
+            if _inside(path, root):
+                files.append(relative)
+            else:
+                skip("outside-root")
+        # Absent (deleted tracked) paths are simply not part of the state.
+    return files, links, excluded
+
+
+def _limit(files: list[str], links: list[str], problems: list[str], truncated: bool):
+    if truncated or len(files) + len(links) > MAX_FILES:
+        problems.append(f"more than {MAX_FILES} files")
+        keep = MAX_FILES
+        files, links = files[:keep], links[:max(0, keep - len(files))]
+    return files, links
+
+
+def _git_inventory(root: Path) -> Inventory | None:
+    listing = _git_names(root, ["ls-files", "-z", "--cached", "--others",
+                                "--exclude-per-directory=" + RULE_FILE], MAX_LISTED)
+    if listing is None:
+        return None
+    names, truncated = listing
+    unique = sorted(set(names))
+    files, links, excluded = _classify(root, unique)
+    rules, problems = _exclusion_rules(root, unique)
+    files, links = _limit(files, links, problems, truncated)
+    return Inventory(root, tuple(files), "git", not problems, "; ".join(problems), git=True,
+                     links=tuple(links), rules=rules, problems=tuple(problems),
+                     excluded=tuple(sorted(excluded.items())))
+
+
+def _walk_inventory(root: Path, problems: list[str]) -> Inventory:
+    files: list[str] = []
+    links: list[str] = []
+    excluded: dict[str, int] = {}
+    truncated = False
+
+    def skip(reason):
+        excluded[reason] = excluded.get(reason, 0) + 1
+
+    def failed(error: OSError):
+        problems.append(f"could not list {error.filename or 'a directory'}")
+
+    for current, dirs, names in os.walk(root, followlinks=False, onerror=failed):
+        here = Path(current)
+        kept = []
+        for d in sorted(dirs):
+            relative = (here / d).relative_to(root).as_posix()
+            if is_link_or_reparse(here / d):
+                links.append(relative)
+            elif d in WALK_PRUNE:
+                skip("pruned-directory")
+            elif (here / d / ".git").exists():
+                skip("nested-repository")
+            else:
+                kept.append(d)
+        dirs[:] = kept
+        found, linked, other = _classify(root, sorted((here / n).relative_to(root).as_posix()
+                                                     for n in names))
+        files += found
+        links += linked
+        for reason, count in other.items():
+            excluded[reason] = excluded.get(reason, 0) + count
+        if len(files) + len(links) > MAX_FILES:
+            truncated = True
+            break
+    files.sort()
+    links.sort()
+    files, links = _limit(files, links, problems, truncated)
+    return Inventory(root, tuple(files), "walk", not problems, "; ".join(problems), git=False,
+                     links=tuple(links), problems=tuple(problems),
+                     excluded=tuple(sorted(excluded.items())))
 
 
 def inventory(root: Path) -> Inventory:
-    """Files that make up the project state, deterministic and bounded.
-
-    Git repositories: tracked + untracked-not-ignored files (hardened ``git
-    ls-files``). Otherwise, or if Git is unavailable: a walk that prunes common
-    build/dependency folders and nested repositories, never following links.
-    """
+    """Files that make up the project state: deterministic, bounded, explicit."""
     root = root.resolve()
     if is_git_repository(root):
-        # Only versioned .gitignore files decide what is ignored: .git/info/exclude
-        # and core.excludesFile are repository-local state outside the digest that
-        # an agent could edit to hide files from scans.
-        result = _git(root, "ls-files", "-z", "--cached", "--others",
-                      "--exclude-per-directory=.gitignore")
-        if result is not None and result.returncode == 0:
-            names = sorted({n for n in result.stdout.decode("utf-8", "surrogateescape").split("\0")})
-            files = [n for n in names if _keep(root, n)]
-            complete = len(files) <= MAX_FILES
-            return Inventory(root, tuple(files[:MAX_FILES]), "git", complete,
-                             "" if complete else f"more than {MAX_FILES} files", git=True)
-        note = "git unavailable or failed; walked the directory instead"
-    else:
-        note = ""
-    files: list[str] = []
-    complete = True
-    for current, dirs, names in os.walk(root, followlinks=False):
-        here = Path(current)
-        dirs[:] = sorted(
-            d for d in dirs
-            if d not in WALK_PRUNE and not is_link_or_reparse(here / d)
-            and not (here / d / ".git").exists()
-        )
-        for name in sorted(names):
-            relative = (here / name).relative_to(root).as_posix()
-            if _keep(root, relative):
-                files.append(relative)
-                if len(files) > MAX_FILES:
-                    complete = False
-                    break
-        if not complete:
-            break
-    files.sort()
-    return Inventory(root, tuple(files[:MAX_FILES]), "walk", complete,
-                     note if complete else f"more than {MAX_FILES} files",
-                     git=is_git_repository(root))
+        built = _git_inventory(root)
+        if built is not None:
+            return built
+        return _walk_inventory(root, ["Git could not list this repository; the directory was "
+                                      "walked instead, which is not the Git file set"])
+    return _walk_inventory(root, [])
 
 
-def state_digest(inv: Inventory) -> dict:
-    """SHA-256 over (path, content hash) of every inventory file, in order."""
+# -------------------------------------------------------------------- snapshot
+@dataclass
+class Snapshot:
+    """Content identity of an inventory, with per-file hashes for bound reads."""
+
+    inventory: Inventory
+    digest: str
+    complete: bool
+    hashes: dict            # path -> (sha256, size)
+    stats: dict             # path -> (mtime_ns, size): detects rewrites during verify
+    problems: list
+
+    def summary(self) -> dict:
+        return {"algorithm": DIGEST_ALGORITHM, "digest": self.digest,
+                "files": len(self.inventory.files), "links": len(self.inventory.links),
+                "complete": self.complete, "source": self.inventory.source,
+                "problems": self.problems[:10]}
+
+
+def snapshot(inv: Inventory) -> Snapshot:
+    """SHA-256 over (path, content hash) of every inventory entry, in order."""
     digest = hashlib.sha256()
     total = 0
     complete = inv.complete
-    for relative in inv.files:
-        file_hash = hashlib.sha256()
-        try:
-            with (inv.root / relative).open("rb") as handle:
-                for block in iter(lambda: handle.read(1 << 20), b""):
-                    total += len(block)
-                    if total > MAX_DIGEST_BYTES:
-                        complete = False
-                        break
-                    file_hash.update(block)
-        except OSError:
-            complete = False
-            file_hash.update(b"<unreadable>")
-        if not complete and total > MAX_DIGEST_BYTES:
-            break
+    problems = list(inv.problems)
+    hashes: dict = {}
+    stats: dict = {}
+    entries = sorted([(p, False) for p in inv.files] + [(p, True) for p in inv.links])
+    for relative, is_link in entries:
+        path = inv.root / relative
+        if is_link:
+            try:
+                target = os.readlink(path)
+            except OSError:
+                target, complete = "\0unreadable", False
+                problems.append(f"{relative}: link target unreadable")
+            token = "link:" + hashlib.sha256(os.fsencode(target)).hexdigest()
+        else:
+            file_hash = hashlib.sha256()
+            size = 0
+            try:
+                with _open_nofollow(path) as handle:
+                    while block := handle.read(1 << 20):
+                        size += len(block)
+                        total += len(block)
+                        if total > MAX_DIGEST_BYTES:
+                            break
+                        file_hash.update(block)
+                    info = os.fstat(handle.fileno())
+                stats[relative] = (info.st_mtime_ns, info.st_size)
+                token = file_hash.hexdigest()
+                hashes[relative] = (token, size)
+            except OSError:
+                complete = False
+                problems.append(f"{relative}: unreadable")
+                token = "unreadable"
+            if total > MAX_DIGEST_BYTES:
+                complete = False
+                problems.append(f"project content exceeds {MAX_DIGEST_BYTES} bytes")
+                break
         digest.update(relative.encode("utf-8", "surrogateescape") + b"\0"
-                      + file_hash.hexdigest().encode("ascii") + b"\n")
-    return {"algorithm": "sha256-path-content-v1", "digest": digest.hexdigest(),
-            "files": len(inv.files), "complete": complete, "source": inv.source}
+                      + token.encode("ascii") + b"\n")
+    return Snapshot(inv, digest.hexdigest(), complete, hashes, stats, problems)
+
+
+def state_digest(inv: Inventory) -> dict:
+    return snapshot(inv).summary()
 
 
 # --------------------------------------------------------------------- context
 @dataclass
 class Context:
+    """What one builtin validator sees.
+
+    With a ``snapshot``, every byte a validator reads is checked against the
+    hash the snapshot recorded for that file: a validator never certifies
+    content other than the content the evidence is bound to. A mismatch is
+    recorded in ``observations`` and makes the verification indeterminate.
+    """
+
     root: Path
     inventory: Inventory
     params: dict = field(default_factory=dict)
     commands: list = field(default_factory=list)
+    snapshot: Snapshot | None = None
+    observations: list | None = None
     _cache: dict = field(default_factory=dict)
+    _problems: dict = field(default_factory=dict)
     _cached_bytes: int = 0
 
+    def problem(self, relative: str) -> str | None:
+        """Why the last read of ``relative`` yielded no content, if it did not."""
+        return self._problems.get(relative)
+
+    def _bound(self, relative: str, sha: str | None, size: int) -> bool:
+        if self.snapshot is None:
+            return True
+        expected = self.snapshot.hashes.get(relative)
+        if sha is None:  # oversized read: only a lower bound of the size is known
+            ok = expected is not None and expected[1] >= size
+        else:
+            ok = expected == (sha, size)
+        if not ok:
+            self._problems[relative] = "changed while verifying"
+            if self.observations is not None:
+                self.observations.append(relative)
+        return ok
+
     def text(self, relative: str, max_bytes: int = DEFAULT_MAX_FILE_BYTES) -> str | None:
-        """Decoded text, or None for binary, oversized or unreadable files."""
+        """Decoded text, or None for binary, oversized, unreadable or changed files."""
         key = (relative, max_bytes)
         if key in self._cache:
             return self._cache[key]
         value = None
         path = self.root / relative
         try:
-            if not is_link_or_reparse(path) and _inside(path, self.root):
-                with open(path, "rb") as handle:
-                    raw = handle.read(max_bytes + 1)  # never more than the limit
-                if len(raw) <= max_bytes and b"\0" not in raw[:8192]:
+            if is_link_or_reparse(path) or not _inside(path, self.root):
+                raise OSError("link")
+            with _open_nofollow(path) as handle:
+                raw = handle.read(max_bytes + 1)
+            if len(raw) > max_bytes:
+                if self._bound(relative, None, len(raw)):
+                    self._problems[relative] = f"larger than {max_bytes} bytes"
+            elif self._bound(relative, hashlib.sha256(raw).hexdigest(), len(raw)):
+                if b"\0" in raw[:BINARY_PROBE]:
+                    self._problems[relative] = "binary"
+                else:
                     value = raw.decode("utf-8", "replace")
         except OSError:
-            value = None
+            self._problems[relative] = "unreadable"
         size = len(value) if value else 0
         if self._cached_bytes + size <= MAX_TEXT_CACHE_BYTES:
             self._cache[key] = value
             self._cached_bytes += size
         return value
+
+    def lines(self, relative: str):
+        """Every line of a text file, streamed with bounded memory.
+
+        Binary files (NUL in the first 8 KiB) yield nothing and are marked
+        ``binary``. A line longer than 1 MiB is yielded in overlapping windows
+        under the same number. The whole file is hashed and bound to the
+        snapshot; check ``problem()`` after iterating.
+        """
+        self._problems.pop(relative, None)
+        path = self.root / relative
+        file_hash = hashlib.sha256()
+        size = 0
+        try:
+            if is_link_or_reparse(path) or not _inside(path, self.root):
+                raise OSError("link")
+            with _open_nofollow(path) as handle:
+                first = handle.read(BINARY_PROBE)
+                binary = b"\0" in first
+                pending = first
+                number = 1
+                chunk = first
+                while True:
+                    file_hash.update(chunk)
+                    size += len(chunk)
+                    if not binary:
+                        parts = pending.split(b"\n")
+                        pending = parts.pop()
+                        for part in parts:
+                            yield number, part.rstrip(b"\r").decode("utf-8", "replace")
+                            number += 1
+                        if len(pending) > MAX_LINE_BYTES:
+                            yield number, pending.decode("utf-8", "replace")
+                            pending = pending[-1024:]
+                    chunk = handle.read(1 << 20)
+                    if not chunk:
+                        break
+                    if not binary:
+                        pending += chunk
+                if not binary and pending:
+                    yield number, pending.rstrip(b"\r").decode("utf-8", "replace")
+        except OSError:
+            self._problems[relative] = "unreadable"
+            return
+        if self._bound(relative, file_hash.hexdigest(), size) and binary:
+            self._problems[relative] = "binary"
+
+    def committed(self, relative: str) -> bool:
+        """The file's current bytes are its committed HEAD version (reviewable)."""
+        if not self.inventory.git:
+            return False
+        path = self.root / relative
+        try:
+            raw = _read_limited(path, 16 * 1024 * 1024)
+        except OSError:
+            return False
+        if raw is None or not self._bound(relative, hashlib.sha256(raw).hexdigest(), len(raw)):
+            return False
+        heads = committed_blobs(self.root, [relative])
+        return bool(heads) and matches_commit(raw, heads.get(relative))
 
 
 @dataclass
@@ -289,29 +677,56 @@ ALLOW_SECRET = "syncode: allow-secret"
 ENV_TEMPLATE = re.compile(r"\.env\.(?:example|sample|template|dist)\Z")
 
 
+def _unreadable(problem: str | None) -> bool:
+    return problem is not None and problem not in ("binary",) and not problem.startswith("larger")
+
+
 def check_secrets(ctx: Context) -> Result:
-    limit = int(ctx.params.get("maxFileBytes", DEFAULT_MAX_FILE_BYTES))
-    findings, suppressed, skipped = [], 0, 0
+    """Stream every non-binary file completely (no size cut-off).
+
+    Binary files are skipped by declared policy and counted. Unreadable or
+    changed files make the result ``error``: coverage of a locked check is
+    never silently reduced. A ``syncode: allow-secret`` marker is honoured only
+    in committed content (the file's bytes equal HEAD), so a suppression is
+    attributable to a reviewed commit; elsewhere it is reported as a finding.
+    """
+    findings, suppressed, errors = [], [], []
+    scanned = binary = 0
     for relative in ctx.inventory.files:
-        text = ctx.text(relative, limit)
-        if text is None:
-            skipped += 1
-            continue
-        for number, line in enumerate(text.splitlines(), 1):
+        local, marked, seen = [], [], set()
+        for number, line in ctx.lines(relative):
+            if number in seen:
+                continue
             for name, pattern in SECRET_PATTERNS:
                 if pattern.search(line):
-                    if ALLOW_SECRET in line:
-                        suppressed += 1
-                    else:
-                        # Location and pattern only: never the matched value.
-                        findings.append(f"{relative}:{number}: {name}")
+                    seen.add(number)
+                    (marked if ALLOW_SECRET in line else local).append(f"{relative}:{number}: {name}")
                     break
-    note = f"; {suppressed} suppressed with '{ALLOW_SECRET}'" if suppressed else ""
-    note += f"; {skipped} binary/oversized files not scanned" if skipped else ""
+        problem = ctx.problem(relative)
+        if problem == "binary":
+            binary += 1
+            continue
+        if problem:
+            errors.append(f"{relative}: {problem}")
+            continue
+        scanned += 1
+        # Location and pattern only: never the matched value.
+        findings += local
+        if marked:
+            if ctx.committed(relative):
+                suppressed += [f"{m} (suppressed in committed content)" for m in marked]
+            else:
+                findings += [f"{m} (suppression not honoured: file differs from HEAD)"
+                             for m in marked]
+    note = f"; {len(suppressed)} suppressed with '{ALLOW_SECRET}' in committed files" if suppressed else ""
+    note += f"; {binary} binary file(s) skipped by policy" if binary else ""
     if findings:
-        return Result("failed", f"{len(findings)} credential pattern(s) found{note}", findings)
-    return Result("passed", f"no credential patterns in {len(ctx.inventory.files) - skipped} "
-                            f"text files{note}")
+        return Result("failed", f"{len(findings)} credential pattern(s) found{note}",
+                      findings + errors + suppressed)
+    if errors:
+        return Result("error", f"{len(errors)} file(s) could not be scanned{note}",
+                      errors + suppressed)
+    return Result("passed", f"no credential patterns in {scanned} text file(s){note}", suppressed)
 
 
 def check_env_files(ctx: Context) -> Result:
@@ -328,22 +743,30 @@ CONFLICT = re.compile(r"^(?:<{7}|>{7})(?: |$)", re.M)
 
 
 def check_conflict_markers(ctx: Context) -> Result:
-    findings = []
+    findings, errors = [], []
     for relative in ctx.inventory.files:
-        text = ctx.text(relative)
-        if text and CONFLICT.search(text):
-            for number, line in enumerate(text.splitlines(), 1):
-                if CONFLICT.match(line):
-                    findings.append(f"{relative}:{number}")
-                    break
+        hit = None
+        for number, line in ctx.lines(relative):
+            if hit is None and CONFLICT.match(line):
+                hit = number
+        problem = ctx.problem(relative)
+        if problem and problem != "binary":
+            errors.append(f"{relative}: {problem}")
+        elif hit is not None:
+            findings.append(f"{relative}:{hit}")
     if findings:
-        return Result("failed", f"conflict markers in {len(findings)} file(s)", findings)
+        return Result("failed", f"conflict markers in {len(findings)} file(s)", findings + errors)
+    if errors:
+        return Result("error", f"{len(errors)} file(s) could not be read", errors)
     return Result("passed", "no conflict markers")
 
 
 def check_git_repository(ctx: Context) -> Result:
     if ctx.inventory.git:
-        return Result("passed", "Git repository")
+        return Result("passed", "Git repository (inventory listed by Git)")
+    if is_git_repository(ctx.root):
+        return Result("error", "a .git marker exists but Git could not list the repository",
+                      list(ctx.inventory.problems))
     return Result("failed", "not a Git repository")
 
 
@@ -392,11 +815,12 @@ def check_python_syntax(ctx: Context) -> Result:
         return Result("skipped", "no Python files")
     if len(files) > limit:
         return Result("error", f"{len(files)} Python files exceed maxFiles={limit}")
-    errors = []
+    errors, unread = [], []
     for relative in files:
         text = ctx.text(relative)
         if text is None:
-            errors.append(f"{relative}: unreadable, binary or larger than 1 MiB")
+            problem = ctx.problem(relative) or "unreadable"
+            (unread if _unreadable(problem) else errors).append(f"{relative}: {problem}")
             continue
         try:
             # compile() parses and generates bytecode; it never executes the module.
@@ -408,7 +832,9 @@ def check_python_syntax(ctx: Context) -> Result:
     version = ".".join(map(str, sys.version_info[:2]))
     if errors:
         return Result("failed", f"{len(errors)} of {len(files)} Python file(s) do not compile "
-                                f"(Python {version})", errors)
+                                f"(Python {version})", errors + unread)
+    if unread:
+        return Result("error", f"{len(unread)} Python file(s) could not be read", unread)
     return Result("passed", f"{len(files)} Python file(s) compile (Python {version})")
 
 
@@ -468,16 +894,22 @@ HTML_LANG = re.compile(r"<html\b[^>]*\blang\s*=\s*[\"']?[A-Za-z]", re.I)
 
 
 def check_html_lang(ctx: Context) -> Result:
-    pages = [f for f in ctx.inventory.files if f.lower().endswith((".html", ".htm"))][:500]
+    """Advisory heuristic: an ``<html>`` start tag without a ``lang`` attribute."""
+    pages = [f for f in ctx.inventory.files if f.lower().endswith((".html", ".htm"))]
     if not pages:
         return Result("skipped", "no HTML documents")
-    missing = []
+    missing, unread = [], []
     for relative in pages:
-        text = ctx.text(relative) or ""
+        text = ctx.text(relative)
+        if text is None:
+            unread.append(f"{relative}: {ctx.problem(relative) or 'unreadable'}")
+            continue
         if re.search(r"<html\b", text, re.I) and not HTML_LANG.search(text):
             missing.append(f"{relative}: <html> without lang")
     if missing:
-        return Result("failed", f"{len(missing)} HTML document(s) without lang", missing)
+        return Result("failed", f"{len(missing)} HTML document(s) without lang", missing + unread)
+    if unread:
+        return Result("error", f"{len(unread)} HTML document(s) could not be read", unread)
     return Result("passed", f"{len(pages)} HTML document(s) checked")
 
 

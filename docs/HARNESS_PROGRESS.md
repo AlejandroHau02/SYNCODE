@@ -27,6 +27,8 @@ Transformar SYNCODE en una infraestructura local-first de Harness Engineering (S
 | Documentación | Completado | `430989f` | README, guía, agentes, contrato CLI, ADR, INSTALL |
 | Revisión independiente y correcciones | Completado | `61c7c8a` | 2 revisores de solo lectura; 1 crítico, 3 altos y varios medios corregidos con pruebas adversariales (`tests/test_harness_security.py`) |
 | PR | Borrador abierto (#22, sin fusionar) | | CI sobre `61c7c8a`: ver el PR |
+| Auditoría de hardening (Codex) | Recibida | `58f4893` | [HARNESS_HARDENING_AUDIT.md](HARNESS_HARDENING_AUDIT.md): GO condicionado (arquitectura), NO-GO (fusión) |
+| H-A Inventario e identidad (HD-01, HD-02, HD-10) | En curso | | Inicio sobre `58f4893` |
 
 ## Métricas medidas (Windows 11, Python 3.12, 2026-12-15)
 

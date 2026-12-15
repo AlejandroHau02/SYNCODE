@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
   "id": "git",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "title": "Git hygiene",
   "description": "Working-tree discipline, reviewable history and conflict-free files.",
   "layer": "global",
@@ -30,7 +30,7 @@
       "builtin": "git-repository",
       "severity": "advisory",
       "locked": false,
-      "description": "The project is under Git version control."
+      "description": "Git lists the project (a .git marker that Git cannot read is an error)."
     },
     {
       "id": "git.conflict-markers",

@@ -32,7 +32,7 @@ import transaction
 INSTRUCTIONS = {"claude": "CLAUDE.md", "codex": "AGENTS.md"}
 HOOK_FILES = {"claude": ".claude/settings.local.json", "codex": ".codex/hooks.json"}
 MANAGED = frozenset(INSTRUCTIONS.values()) | frozenset(HOOK_FILES.values())
-STATE_GITIGNORE = "# SYNCODE local state (never committed)\nproject.lock\ntransaction/\nevidence/\n"
+from harness_checks import STATE_GITIGNORE  # noqa: E402  (also trusted by the inventory)
 CONFIG_TEMPLATE = {
     "schemaVersion": 1,
     "harnesses": {"enable": [], "disable": []},
@@ -270,13 +270,11 @@ def status(root: Path, home: Path) -> dict:
                     state = "invalid-json"
             report["files"][relative] = state
     try:
-        facts, resolution = runtime.load(root)
+        current, facts, resolution = runtime.current_binding(root)
         report["config"] = "present" if resolution.config.present else "absent"
         report["harnesses"] = [a.harness.id for a in resolution.applied]
         report["trust"] = evidence.trust_status(home, root, resolution.config.commands)["state"]
-        from harness_checks import state_digest
-        current = {"projectRoot": str(root),
-                   "binding": runtime.binding(facts, resolution, state_digest(facts.inventory))}
+        report["inventory"] = facts.to_json()["inventory"]
         report["gate"] = evidence.gate(home, current)["verdict"]
         if any(state == "managed" for rel, state in report["files"].items() if rel in INSTRUCTIONS.values()):
             expected = project_block(resolution)
