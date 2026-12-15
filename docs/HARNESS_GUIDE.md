@@ -22,7 +22,7 @@ syncode.py (CLI) · sync.py/doctor.py (instalación global) · Desktop (catálog
 | Validador integrado | Función de SYNCODE determinista, de solo lectura, sin subprocesos ni ejecución de código del proyecto. |
 | Comando de proyecto | Validador declarado por el proyecto (pruebas, linters). Solo se ejecuta con la aprobación del usuario. |
 | Evidencia | Resultado de `verify`, firmado con HMAC y vinculado a la huella de los archivos, la configuración y los harnesses. |
-| Aceptación | `accepted` (todos los obligatorios en `passed`) · `rejected` (algún obligatorio en `failed`) · `incomplete` (`error`, `blocked` o `unsupported`, nada verificado, o archivos cambiados durante la verificación). |
+| Aceptación | `accepted` (todos los obligatorios en `passed`) · `rejected` (algún obligatorio en `failed`) · `incomplete` (algún obligatorio en `error`, `blocked`, `unsupported` o `skipped`, nada verificado, o archivos cambiados durante la verificación). Si un obligatorio no aplica a tu proyecto (p. ej. `node` activado sin `package.json`), desactívalo o rebájalo explícitamente. |
 | Gate | `accepted`, `rejected`, `incomplete`, `stale` (algo cambió después de verificar), `no-evidence` o `invalid` (evidencia corrupta, alterada, de otro proyecto o de otra máquina). |
 
 ### Harnesses incluidos
@@ -72,7 +72,7 @@ Códigos de salida: `0` éxito/aceptado; `3` no aceptado (`rejected`, `incomplet
   "schemaVersion": 1,
   "syncode": ">=0.5.0 <1.0.0",
   "harnesses": {"enable": ["node"], "disable": ["documentation"]},
-  "params": {"security": {"maxFileBytes": 2097152}},
+  "params": {"python": {"maxFiles": 10000}},
   "checks": {"docs.readme": {"severity": "required"}},
   "commands": [
     {"id": "unit", "kind": "test", "run": ["python", "-m", "pytest", "-q"], "timeout": 900}
@@ -84,9 +84,10 @@ Reglas:
 
 - Todo campo es opcional salvo `schemaVersion`. Un id, check o parámetro desconocido es un error (`harness-unknown`), nunca se ignora.
 - Activar y desactivar el mismo harness es contradictorio (`project-config-invalid`).
-- Un validador `locked`, o un harness que lo contiene, no puede desactivarse ni rebajarse (`policy-locked`).
+- Un validador `locked`, o un harness que lo contiene, no puede desactivarse ni rebajarse, y los parámetros de ese harness no pueden modificarse (`policy-locked`).
 - No se puede desactivar una dependencia requerida (`harness-conflict`).
-- `commands[].run` es un argv literal sin shell. En Windows, un `.cmd`/`.bat` debe declararse explícitamente (`["cmd", "/c", …]`); de lo contrario el resultado es `unsupported`.
+- `commands[].run` es un argv literal sin shell. Un nombre sin ruta (`python`, `npm`) se busca solo en entradas absolutas del PATH **fuera** del proyecto (no en el directorio actual ni en un `.venv` del proyecto); para un ejecutable del proyecto, declara su ruta relativa (`[".venv/Scripts/python", …]`). En Windows, un `.cmd`/`.bat` debe declararse explícitamente (`["cmd", "/c", …]`); de lo contrario el resultado es `unsupported`.
+- La aprobación cubre id, tipo, argv, timeout y severidad: cambiar cualquiera exige aprobar de nuevo. La salida guardada es el final (4000 caracteres) con los secretos reconocibles enmascarados; al agotar el timeout se detiene todo el árbol de procesos.
 - Un comando que modifica archivos del proyecto vuelve la verificación `incomplete`. Ignora los archivos generados en `.gitignore`.
 - Un secreto de ejemplo intencionado puede marcarse en su línea con `syncode: allow-secret`; la evidencia informa cuántos se suprimieron.
 
@@ -116,9 +117,9 @@ Reglas:
 | Definiciones de harness | Solo las incluidas en SYNCODE. `REGISTRY.lock.json` fija el SHA-256 de cada archivo (`registry-integrity`). Se rechazan enlaces y referencias fuera del directorio del harness. |
 | Configuración de proyecto | Esquema cerrado, límites de tamaño; no puede definir harnesses, ni código, ni elevar privilegios. |
 | Comandos | Solo con aprobación del usuario, guardada en `~/.syncode/trust.json` (fuera del repositorio) y ligada a la ruta del proyecto y al SHA-256 de los comandos. Sin shell; timeout; salida acotada. |
-| Git | Invocación de solo lectura endurecida (`core.fsmonitor=false`, `core.hooksPath=`, `--no-optional-locks`, sin configuración de sistema) para que la configuración del repositorio no pueda ejecutar comandos. |
+| Git | Ejecutable buscado fuera del proyecto; invocación de solo lectura endurecida (`core.fsmonitor=false`, `core.hooksPath=`, `--no-optional-locks`, `--work-tree` fijo, sin configuración de sistema) para que la configuración del repositorio no pueda ejecutar comandos. El inventario solo respeta los `.gitignore` versionados: `.git/info/exclude` y `core.excludesFile` no ocultan archivos a los escaneos. |
 | Evidencia | HMAC-SHA256 con clave local `~/.syncode/evidence.key`; ligada al proyecto; nunca se versiona. No protege frente a un proceso del mismo usuario que lea la clave. |
-| Agente | El guard de Claude Code bloquea `trust --approve` y la edición de evidencias; es de mejor esfuerzo. |
+| Agente | El gate `Stop` sigue activo aunque se borre `.syncode/harness.json`. El guard de Claude Code bloquea `trust --approve` y la edición de evidencias; es de mejor esfuerzo (un script intermedio puede evadirlo). |
 
 ## 5. Mantener y ampliar harnesses
 
@@ -133,7 +134,7 @@ Los proyectos no pueden aportar harnesses. Una capacidad nueva entra en el regis
 
 | Nivel | Qué | Comando |
 | --- | --- | --- |
-| L1 | Lock del registro, esquemas, compilación de Python | `python scripts/syncode.py harness lock --check` · `verify --no-commands` |
+| L1 | Lock del registro, esquemas, compilación de Python | `python scripts/syncode.py harness lock --check` · `verify --no-commands --no-record`: todos los validadores integrados deben salir `passed`; el resultado global es `incomplete` porque los comandos del proyecto quedan `blocked` a propósito |
 | L2 | Pruebas unitarias del componente afectado | `python -m unittest tests.test_harness_runtime` (etc.) |
 | L3 | Integración: suite completa, ciclo de vida en proyectos sintéticos | `python -m unittest discover -s tests` |
 | L4 | Self-hosting, CI Ubuntu+Windows, compilación Desktop, agentes reales | `syncode verify --project .` (aprobado) · CI · [HARNESS_AGENTS.md](HARNESS_AGENTS.md) |
@@ -146,3 +147,6 @@ Los proyectos no pueden aportar harnesses. Una capacidad nueva entra en el regis
 - El inventario se limita a 20 000 archivos y 512 MiB; por encima, la verificación es `incomplete`.
 - La detección de secretos usa patrones de alta confianza; no sustituye un escáner dedicado.
 - Los hooks contienen rutas absolutas de la instalación local; mover SYNCODE exige volver a ejecutar `project apply --hooks`.
+- `project apply`/`uninstall` dejan respaldos `*.bak.<fecha>-<id>` junto a `CLAUDE.md`, `AGENTS.md` y los archivos de hooks; aparecen como archivos sin seguimiento (añade `*.bak.*` a tu `.gitignore` o bórralos tras revisar).
+- `project apply` crea `.syncode/.gitignore` antes de comprobar si el plan sigue vigente; un plan rechazado puede dejar ese archivo (inocuo, sin otros cambios).
+- Los ejecutables de un entorno virtual dentro del proyecto no se encuentran por nombre: decláralos con su ruta relativa.

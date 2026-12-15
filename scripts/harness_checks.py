@@ -20,6 +20,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 
 from path_safety import is_link_or_reparse
@@ -30,6 +31,7 @@ MAX_DIGEST_BYTES = 512 * 1024 * 1024
 DEFAULT_MAX_FILE_BYTES = 1024 * 1024
 MAX_FINDINGS = 50
 MAX_OUTPUT_CHARS = 4000
+MAX_TEXT_CACHE_BYTES = 64 * 1024 * 1024
 GIT_TIMEOUT = 30
 # Never part of the project state or of scans: SYNCODE's own runtime output.
 EXCLUDED_PREFIXES = (".syncode/evidence/", ".syncode/transaction/", ".syncode/project.lock")
@@ -74,12 +76,58 @@ def _git_env() -> dict:
     return env
 
 
+def _inside(path: Path, root: Path) -> bool:
+    try:
+        path.resolve().relative_to(root.resolve())
+        return True
+    except (OSError, ValueError):
+        return False
+
+
+def resolve_executable(name: str, root: Path) -> str | None:
+    """Absolute path of ``name`` that a repository cannot plant.
+
+    ``shutil.which`` and ``CreateProcess`` on Windows search the current
+    directory first (unless NoDefaultCurrentDirectoryInExePath is set), and
+    SYNCODE runs with the project as working directory, so a repository could
+    ship its own ``git.cmd`` or ``python.exe``. Bare names are therefore looked
+    up only in absolute PATH entries outside the project. A name with a path
+    separator is explicit: it resolves relative to the project root and is used
+    only as declared (and approved).
+    """
+    root = root.resolve()
+    if os.sep in name or (os.altsep and os.altsep in name):
+        candidate = Path(name) if Path(name).is_absolute() else root / name
+        return str(candidate) if candidate.is_file() else None
+    directories = []
+    for entry in os.environ.get("PATH", "").split(os.pathsep):
+        entry = entry.strip().strip('"')
+        if entry and Path(entry).is_absolute() and not _inside(Path(entry), root):
+            directories.append(entry)
+    if os.name == "nt":
+        extensions = [e.lower() for e in os.environ.get("PATHEXT", ".COM;.EXE;.BAT;.CMD").split(";") if e]
+        names = [name] if Path(name).suffix.lower() in extensions else [name + e for e in extensions]
+    else:
+        names = [name]
+    # Manual search (shutil.which before Python 3.12 always tries the current
+    # directory first on Windows, even with an explicit path).
+    for directory in directories:
+        for candidate_name in names:
+            candidate = Path(directory) / candidate_name
+            if candidate.is_file() and (os.name == "nt" or os.access(candidate, os.X_OK)):
+                return str(candidate) if not _inside(candidate, root) else None
+    return None
+
+
 def _git(root: Path, *args: str) -> subprocess.CompletedProcess | None:
-    git = shutil.which("git")
-    if git is None:
+    git = resolve_executable("git", root)
+    if git is None or (os.name == "nt" and git.lower().endswith((".bat", ".cmd"))):
         return None
     try:
-        return subprocess.run([git, *GIT_HARDENING, *args], cwd=root, capture_output=True,
+        # --work-tree pins the scanned tree to the project root (core.worktree
+        # in the repository's config cannot redirect it).
+        return subprocess.run([git, *GIT_HARDENING, "--work-tree", str(root), *args],
+                              cwd=root, capture_output=True,
                               timeout=GIT_TIMEOUT, env=_git_env(), stdin=subprocess.DEVNULL,
                               check=False)
     except (OSError, subprocess.SubprocessError):
@@ -105,8 +153,10 @@ def _keep(root: Path, relative: str) -> bool:
     if not relative or relative.endswith("/") or _excluded(relative):
         return False
     path = root / relative
-    # Never follow links; deleted-but-tracked paths are simply absent.
-    return not is_link_or_reparse(path) and path.is_file()
+    # Never follow links, including a linked parent folder (checked by
+    # resolving: the real path must stay inside the root); deleted-but-tracked
+    # paths are simply absent.
+    return not is_link_or_reparse(path) and path.is_file() and _inside(path, root)
 
 
 def inventory(root: Path) -> Inventory:
@@ -118,7 +168,11 @@ def inventory(root: Path) -> Inventory:
     """
     root = root.resolve()
     if is_git_repository(root):
-        result = _git(root, "ls-files", "-z", "--cached", "--others", "--exclude-standard")
+        # Only versioned .gitignore files decide what is ignored: .git/info/exclude
+        # and core.excludesFile are repository-local state outside the digest that
+        # an agent could edit to hide files from scans.
+        result = _git(root, "ls-files", "-z", "--cached", "--others",
+                      "--exclude-per-directory=.gitignore")
         if result is not None and result.returncode == 0:
             names = sorted({n for n in result.stdout.decode("utf-8", "surrogateescape").split("\0")})
             files = [n for n in names if _keep(root, n)]
@@ -186,22 +240,28 @@ class Context:
     params: dict = field(default_factory=dict)
     commands: list = field(default_factory=list)
     _cache: dict = field(default_factory=dict)
+    _cached_bytes: int = 0
 
     def text(self, relative: str, max_bytes: int = DEFAULT_MAX_FILE_BYTES) -> str | None:
         """Decoded text, or None for binary, oversized or unreadable files."""
         key = (relative, max_bytes)
-        if key not in self._cache:
+        if key in self._cache:
+            return self._cache[key]
+        value = None
+        path = self.root / relative
+        try:
+            if not is_link_or_reparse(path) and _inside(path, self.root):
+                with open(path, "rb") as handle:
+                    raw = handle.read(max_bytes + 1)  # never more than the limit
+                if len(raw) <= max_bytes and b"\0" not in raw[:8192]:
+                    value = raw.decode("utf-8", "replace")
+        except OSError:
             value = None
-            path = self.root / relative
-            try:
-                if not is_link_or_reparse(path) and path.stat().st_size <= max_bytes:
-                    raw = path.read_bytes()
-                    if b"\0" not in raw[:8192]:
-                        value = raw.decode("utf-8", "replace")
-            except OSError:
-                value = None
+        size = len(value) if value else 0
+        if self._cached_bytes + size <= MAX_TEXT_CACHE_BYTES:
             self._cache[key] = value
-        return self._cache[key]
+            self._cached_bytes += size
+        return value
 
 
 @dataclass
@@ -450,35 +510,81 @@ def run_builtin(name: str, ctx: Context) -> Result:
 
 
 # --------------------------------------------------------------- commands
-def _tail(raw: bytes) -> str:
-    text = raw.decode("utf-8", "replace")
+def redact(text: str) -> str:
+    """Mask high-confidence secrets (same patterns as security.secrets)."""
+    for name, pattern in SECRET_PATTERNS:
+        text = pattern.sub(f"[redacted {name}]", text)
+    return text
+
+
+def _tail(handle) -> str:
+    """Last MAX_OUTPUT_CHARS of the captured output, read with a bounded size."""
+    handle.seek(0, os.SEEK_END)
+    size = handle.tell()
+    handle.seek(max(0, size - MAX_OUTPUT_CHARS * 4))
+    text = handle.read().decode("utf-8", "replace").replace("\r\n", "\n")
     text = "".join(ch if ch in "\n\t" or ch.isprintable() else "?" for ch in text)
-    return text[-MAX_OUTPUT_CHARS:]
+    return redact(text[-MAX_OUTPUT_CHARS:])
+
+
+def _kill_tree(process: subprocess.Popen) -> None:
+    """Stop the command and the processes it started."""
+    if os.name == "nt":
+        taskkill = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "taskkill.exe"
+        try:
+            subprocess.run([str(taskkill), "/T", "/F", "/PID", str(process.pid)],
+                           stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                           stderr=subprocess.DEVNULL, timeout=30, check=False)
+        except (OSError, subprocess.SubprocessError):
+            pass
+    else:
+        try:
+            os.killpg(process.pid, 9)
+        except OSError:
+            pass
+    try:
+        process.kill()
+    except OSError:
+        pass
 
 
 def run_command(root: Path, command: dict) -> Result:
-    """Run one approved project command: no shell, literal argv, bounded."""
+    """Run one approved project command: no shell, literal argv, bounded.
+
+    Output goes to a temporary file (no pipe for grandchildren to hold open, no
+    unbounded memory); only its redacted tail is kept. On timeout the whole
+    process tree is stopped.
+    """
     argv = list(command["run"])
-    executable = shutil.which(argv[0], path=os.environ.get("PATH"))
+    executable = resolve_executable(argv[0], root)
     if executable is None:
-        return Result("error", f"executable not found: {argv[0]}")
+        return Result("error", f"executable not found outside the project: {argv[0]} "
+                               "(bare names are searched only in absolute PATH entries "
+                               "outside the project; declare a relative path explicitly)")
     if os.name == "nt" and executable.lower().endswith((".bat", ".cmd")):
         # Batch files reparse their arguments through cmd.exe; refuse implicit use.
         return Result("unsupported", f"{argv[0]} resolves to a batch file; declare the "
                                      "interpreter explicitly, e.g. [\"cmd\", \"/c\", ...]")
     started = time.monotonic()
-    try:
-        completed = subprocess.run([executable, *argv[1:]], cwd=root, shell=False,
-                                   stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                                   stderr=subprocess.STDOUT, timeout=command["timeout"],
-                                   check=False)
-    except subprocess.TimeoutExpired as error:
-        return Result("error", f"timed out after {command['timeout']} s",
-                      [_tail(error.stdout or b"")])
-    except OSError as error:
-        return Result("error", f"could not start: {error.strerror or type(error).__name__}")
-    elapsed = round(time.monotonic() - started, 2)
-    output = _tail(completed.stdout or b"")
-    if completed.returncode == 0:
-        return Result("passed", f"exit 0 in {elapsed} s", [output] if output else [])
-    return Result("failed", f"exit {completed.returncode} in {elapsed} s", [output])
+    with tempfile.TemporaryFile() as output:
+        try:
+            process = subprocess.Popen([executable, *argv[1:]], cwd=root, shell=False,
+                                       stdin=subprocess.DEVNULL, stdout=output,
+                                       stderr=subprocess.STDOUT,
+                                       start_new_session=(os.name != "nt"))
+        except OSError as error:
+            return Result("error", f"could not start: {error.strerror or type(error).__name__}")
+        try:
+            returncode = process.wait(timeout=command["timeout"])
+        except subprocess.TimeoutExpired:
+            _kill_tree(process)
+            try:
+                process.wait(timeout=30)
+            except subprocess.TimeoutExpired:
+                pass
+            return Result("error", f"timed out after {command['timeout']} s", [_tail(output)])
+        elapsed = round(time.monotonic() - started, 2)
+        text = _tail(output)
+    if returncode == 0:
+        return Result("passed", f"exit 0 in {elapsed} s", [text] if text else [])
+    return Result("failed", f"exit {returncode} in {elapsed} s", [text])

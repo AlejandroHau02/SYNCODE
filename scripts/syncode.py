@@ -247,8 +247,13 @@ def cmd_project(args) -> tuple[str, dict]:
 
 
 # ----------------------------------------------------------------------- hooks
-TRUST_APPROVE = re.compile(r"syncode(?:\.py)?[\"']?\s.*\btrust\b.*--approve", re.I | re.S)
-PROTECTED_TEXT = re.compile(r"\.syncode[\\/]+(?:evidence|trust\.json|evidence\.key)", re.I)
+# Option abbreviations are disabled (StrictParser), so "--approve" is the only
+# spelling; the "=" form and any quoting still contain it.
+TRUST_APPROVE = re.compile(r"syncode.*\btrust\b.*--approve", re.I | re.S)
+# "/./" and repeated separators are tolerated: .syncode/./trust.json, .syncode//evidence.
+PROTECTED_TEXT = re.compile(
+    r"\.syncode(?:[\\/]+\.)*[\\/]+(?:evidence|trust\.json|evidence\.key)", re.I)
+HARNESS_CONFIG = re.compile(r"\.syncode(?:[\\/]+\.)*[\\/]+harness\.json\Z", re.I)
 EDIT_TOOLS = ("Write", "Edit", "MultiEdit", "NotebookEdit")
 
 
@@ -271,16 +276,19 @@ def _hook_project(payload: dict) -> Path | None:
         root = Path(candidate).resolve()
     except OSError:
         return None
-    return root if (root / runtime.CONFIG_RELATIVE).is_file() else None
+    # The hook only runs where `project apply --hooks` installed it, so the
+    # project opted in: a missing .syncode/harness.json must not disable the gate.
+    return root if root.is_dir() else None
 
 
 def hook_stop(args) -> int:
     """Block the end of a turn when the project has no current evidence.
 
-    Only harness projects (with .syncode/harness.json) are gated. Rejected or
-    incomplete *current* evidence lets the agent stop: it has verified and
-    must report the result; we cannot force a green build. Missing, stale or
-    invalid evidence blocks once per stop cycle (``stop_hook_active``).
+    The hook is installed per project, so every project it runs in is gated,
+    with or without .syncode/harness.json. Rejected or incomplete *current*
+    evidence lets the agent stop: it has verified and must report the result;
+    a hook cannot force a green build. Missing, stale or invalid evidence
+    blocks once per stop cycle (``stop_hook_active``).
     """
     payload = _hook_payload()
     root = _hook_project(payload)
@@ -327,7 +335,7 @@ def hook_guard(args) -> int:
         target = data.get("file_path") or data.get("notebook_path") or ""
         if isinstance(target, str) and PROTECTED_TEXT.search(target.replace("\\", "/")):
             reason = "SYNCODE evidence and trust state must not be edited by the agent"
-        elif isinstance(target, str) and re.search(r"\.syncode[\\/]harness\.json\Z", target):
+        elif isinstance(target, str) and HARNESS_CONFIG.search(target):
             print(json.dumps({"hookSpecificOutput": {
                 "hookEventName": "PreToolUse", "permissionDecision": "ask",
                 "permissionDecisionReason": "Changing the project harness configuration can "
@@ -340,13 +348,21 @@ def hook_guard(args) -> int:
 
 
 # ------------------------------------------------------------------------ main
+class StrictParser(ContractArgumentParser):
+    """No option abbreviations (``--appr`` must not mean ``--approve``)."""
+
+    def __init__(self, *args, **kwargs):
+        kwargs["allow_abbrev"] = False
+        super().__init__(*args, **kwargs)
+
+
 def _parser(json_errors: bool) -> ContractArgumentParser:
     common = argparse.ArgumentParser(add_help=False)
     common.add_argument("--project", type=Path, default=None, help="Project directory (default: cwd)")
     common.add_argument("--home", type=Path, default=None, help="Override home (testing)")
     common.add_argument("--format", choices=("text", "json"), default="text")
-    parser = ContractArgumentParser(prog="syncode", description="SYNCODE harness CLI",
-                                    json_errors=json_errors)
+    parser = StrictParser(prog="syncode", description="SYNCODE harness CLI",
+                          json_errors=json_errors)
     sub = parser.add_subparsers(dest="command", required=True)
     harness = sub.add_parser("harness", parents=[common], help="Harness registry")
     harness.add_argument("action", choices=("list", "show", "lock"))

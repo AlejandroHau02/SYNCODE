@@ -157,8 +157,9 @@ fn managed_path(path: &str, roots: &[&str]) -> bool {
 }
 
 fn identifier(text: &str, extra: char) -> bool {
+    // 128 covers the registry's check ids ("<harness>.<name>", up to ~103).
     !text.is_empty()
-        && text.len() <= 64
+        && text.len() <= 128
         && text
             .chars()
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == extra)

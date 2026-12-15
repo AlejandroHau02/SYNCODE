@@ -210,19 +210,26 @@ def run(root: Path, agents: tuple[str, ...], hooks: bool, uninstall: bool, apply
         applied = apply_planned_transaction(locked_plan, root, verify_change, write_with_backup,
                                             ensure_safe, report=report, scope=PROJECT_SCOPE)
     except TransactionError as error:
-        if "sync.py --recover" in str(error):
-            raise TransactionError(str(error).replace("sync.py --recover",
-                                                      "syncode project recover"),
-                                   code=error.code) from error
-        raise
+        raise _project_wording(error) from error
     removed = [rel for rel in empties if _delete_if_empty(root, rel)]
     return {"status": "applied", "changes": _describe(applied, root), "applied": True,
             "removed": removed, "outcome": report.outcome}
 
 
+def _project_wording(error: TransactionError) -> TransactionError:
+    """The shared engine speaks of sync.py; in a project the command differs."""
+    if "sync.py --recover" not in str(error):
+        return error
+    return TransactionError(str(error).replace("sync.py --recover", "syncode project recover"),
+                            code=error.code)
+
+
 def recover(root: Path) -> str | None:
     report = TransactionReport()
-    return transaction.recover(root, ensure_safe, report, scope=PROJECT_SCOPE)
+    try:
+        return transaction.recover(root, ensure_safe, report, scope=PROJECT_SCOPE)
+    except TransactionError as error:
+        raise _project_wording(error) from error
 
 
 def init(root: Path) -> Path | None:

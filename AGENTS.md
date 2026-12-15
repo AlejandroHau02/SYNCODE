@@ -15,7 +15,7 @@ SYNCODE is a local-first harness-engineering infrastructure. Before architecture
 
 | Level | When | Command |
 | --- | --- | --- |
-| L1 | Every change | `python scripts/syncode.py harness lock --check` and `python scripts/syncode.py verify --project . --no-commands --no-record` (static validators) |
+| L1 | Every change | `python scripts/syncode.py harness lock --check` and `python scripts/syncode.py verify --project . --no-commands --no-record` (built-in validators must all pass; overall `incomplete` is expected because project commands are deliberately `blocked`) |
 | L2 | Changed component | `python -m unittest tests.test_<component>` |
 | L3 | Before each commit | `python -m unittest discover -s tests -v` |
 | L4 | Before a PR | `python scripts/syncode.py verify --project .` with approved commands, CI (Ubuntu + Windows, Desktop build); real agent runs when adapters change (`docs/HARNESS_AGENTS.md`) |

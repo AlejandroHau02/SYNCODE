@@ -87,6 +87,10 @@ class CompositionTests(HarnessCase):
         self.assert_code("policy-locked", harnesses={"disable": ["security"]})
         self.assert_code("policy-locked", checks={"security.secrets": {"severity": "off"}})
         self.assert_code("policy-locked", checks={"security.env-files": {"severity": "advisory"}})
+        # Params of a harness with locked checks are part of its policy:
+        # maxFileBytes=0 would otherwise make the secrets scan skip every file.
+        self.assert_code("policy-locked", params={"security": {"maxFileBytes": 0}})
+        self.assert_code("policy-locked", params={"security": {"maxFileBytes": 2048}})
 
     def test_required_dependency_cannot_be_disabled(self):
         self.assert_code("harness-conflict", harnesses={"disable": ["engineering-core"]})
@@ -96,8 +100,10 @@ class CompositionTests(HarnessCase):
                          harnesses={"enable": ["node"], "disable": ["node"]})
         self.assert_code("harness-unknown", harnesses={"enable": ["ghost"]})
         self.assert_code("harness-unknown", checks={"ghost.check": {"severity": "off"}})
-        self.assert_code("harness-unknown", params={"security": {"ghost": 1}})
-        self.assert_code("project-config-invalid", params={"security": {"maxFileBytes": "big"}})
+        self.assert_code("harness-unknown", harnesses={"enable": ["python"]},
+                         params={"python": {"ghost": 1}})
+        self.assert_code("project-config-invalid", harnesses={"enable": ["python"]},
+                         params={"python": {"maxFiles": "many"}})
         self.assert_code("project-config-invalid", commands=[{"id": "t", "kind": "test",
                                                               "run": "pytest"}])
         self.assert_code("project-config-invalid", hooks={"stop": True})
@@ -117,13 +123,13 @@ class CompositionTests(HarnessCase):
     def test_project_layer_overrides_are_annotated(self):
         config(self.project, checks={"docs.readme": {"severity": "required"},
                                      "testing.declared": {"severity": "advisory"}},
-               params={"security": {"maxFileBytes": 2048}})
+               harnesses={"enable": ["python"]}, params={"python": {"maxFiles": 2048}})
         explained = runtime.load(self.project)[1].explain()
         checks = {c["id"]: c for c in explained["checks"]}
         self.assertEqual((checks["docs.readme"]["severity"], checks["docs.readme"]["source"]),
                          ("required", "project"))
         self.assertEqual(checks["security.secrets"]["source"], "global:security")
-        self.assertEqual(explained["params"]["security"]["maxFileBytes"],
+        self.assertEqual(explained["params"]["python"]["maxFiles"],
                          {"value": 2048, "source": "project"})
 
 
@@ -140,6 +146,11 @@ class AcceptanceTests(unittest.TestCase):
         self.assertEqual(acceptance([self.r("passed"), self.r("failed", "advisory")])["state"],
                          "accepted")
         self.assertEqual(acceptance([self.r("skipped")])["state"], "incomplete")
+        # ...not even next to a passing one (e.g. node enabled without package.json).
+        mixed = acceptance([self.r("passed"), self.r("skipped")])
+        self.assertEqual((mixed["state"], mixed["unresolved"]), ("incomplete", ["c.skipped-required"]))
+        self.assertEqual(acceptance([self.r("passed"), self.r("skipped", "advisory")])["state"],
+                         "accepted")
         self.assertEqual(acceptance([])["state"], "incomplete")
 
 

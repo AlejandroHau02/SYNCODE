@@ -186,9 +186,11 @@ class StopHookTests(EvidenceCase):
         self.verify()
         self.assertEqual(self.hook(payload), 0)
 
-    def test_projects_without_harness_config_are_not_gated(self):
+    def test_removing_the_harness_config_does_not_disable_the_gate(self):
+        # The hook is installed per project: deleting the config (e.g. with a
+        # shell command the guard does not see) must not end the gating.
         (self.project / ".syncode" / "harness.json").unlink()
-        self.assertEqual(self.hook({}), 0)
+        self.assertEqual(self.hook({}), 2)
 
     def test_malformed_hook_input_does_not_crash(self):
         code, _ = self.cli("hook", "stop", "--home", str(self.home), stdin="not json")

@@ -142,7 +142,8 @@ def load_project_config(root: Path) -> ProjectConfig:
         return ProjectConfig()
     if not path.is_file():
         raise HarnessError(f"{CONFIG_RELATIVE} is not a regular file")
-    raw = path.read_bytes()
+    with open(path, "rb") as handle:
+        raw = handle.read(MAX_CONFIG_BYTES + 1)
     if len(raw) > MAX_CONFIG_BYTES:
         raise HarnessError(f"{CONFIG_RELATIVE} exceeds {MAX_CONFIG_BYTES} bytes")
     try:
@@ -355,6 +356,7 @@ def compose(applied, config: ProjectConfig):
             checks.append(EffectiveCheck(spec.id, spec.harness, spec.builtin, severity,
                                          spec.locked, spec.description, source))
     applied_ids = {a.harness.id for a in applied}
+    applied_by_id = {a.harness.id: a for a in applied}
     for check_id in config.checks:
         if check_id not in known_checks:
             raise HarnessError(f"Override for unknown or unapplied check: {check_id}",
@@ -374,6 +376,12 @@ def compose(applied, config: ProjectConfig):
         if harness_id not in applied_ids:
             raise HarnessError(f"Params for unapplied harness: {harness_id}",
                                code="harness-unknown")
+        locked = [c.id for c in applied_by_id[harness_id].harness.checks if c.locked]
+        if values and locked:
+            # Params tune how a check runs; for locked policies they are part of
+            # the policy (e.g. security.maxFileBytes=0 would skip every file).
+            raise HarnessError(f"Params of {harness_id} are locked with its checks "
+                               f"({', '.join(locked)})", code="policy-locked")
         for key, value in values.items():
             defaults = params[harness_id]
             if key not in defaults:
@@ -388,10 +396,14 @@ def compose(applied, config: ProjectConfig):
 
 # --------------------------------------------------------------------- verify
 def acceptance(results: list[dict]) -> dict:
-    """``accepted`` only if every required check passed and at least one ran."""
+    """``accepted`` only if every required check passed and at least one ran.
+
+    Any other status of a required check (error, blocked, unsupported, and
+    also skipped: "nothing to check" is not a pass) leaves it unresolved.
+    """
     required = [r for r in results if r["severity"] == "required"]
     failed = [r["id"] for r in required if r["status"] == "failed"]
-    unresolved = [r["id"] for r in required if r["status"] in ("error", "blocked", "unsupported")]
+    unresolved = [r["id"] for r in required if r["status"] not in ("passed", "failed")]
     passed = [r["id"] for r in required if r["status"] == "passed"]
     if failed:
         return {"state": "rejected", "failed": failed, "unresolved": unresolved,

@@ -33,7 +33,6 @@ EVIDENCE_DIR = ".syncode/evidence"
 EVIDENCE_FILE = "latest.json"
 MAX_STATE_BYTES = 1024 * 1024
 MAX_EVIDENCE_BYTES = 4 * 1024 * 1024
-VERDICTS = ("accepted", "rejected", "incomplete", "stale", "no-evidence", "invalid")
 
 
 def _canonical(value) -> bytes:
@@ -66,7 +65,8 @@ def _read_bounded(path: Path, base: Path, limit: int) -> bytes | None:
     ensure_safe(path, base)
     if not path.exists():
         return None
-    raw = path.read_bytes()
+    with open(path, "rb") as handle:
+        raw = handle.read(limit + 1)
     if len(raw) > limit:
         raise SyncodeError(f"File exceeds {limit} bytes: {path}", code="integrity-mismatch")
     return raw
@@ -76,7 +76,10 @@ def _read_bounded(path: Path, base: Path, limit: int) -> bytes | None:
 def commands_digest(commands) -> str | None:
     if not commands:
         return None
-    canonical = sorted(({"id": c["id"], "run": list(c["run"])} for c in commands),
+    # Everything that decides what runs and how its result counts: a later
+    # change of severity or timeout also needs a new approval.
+    canonical = sorted(({"id": c["id"], "kind": c["kind"], "run": list(c["run"]),
+                         "timeout": c["timeout"], "severity": c["severity"]} for c in commands),
                        key=lambda c: c["id"])
     return hashlib.sha256(_canonical(canonical)).hexdigest()
 
