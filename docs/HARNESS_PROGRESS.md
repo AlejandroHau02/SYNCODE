@@ -24,17 +24,18 @@ Transformar SYNCODE en una infraestructura local-first de Harness Engineering (S
 | B4 Integración con agentes | Completado (Codex Stop: simulado) | `4893cdf`, `e357cb3` | Ejecuciones reales de Claude Code 2.1.347 y Codex 0.171.0 ([HARNESS_AGENTS.md](HARNESS_AGENTS.md)) |
 | B5 Ciclo de vida | Completado | `b7a405b`, `4893cdf` | Transacciones parametrizadas por `Scope`; `test_harness_project.py` (idempotencia, conflictos, recuperación, desinstalación, enlaces) |
 | B6 CLI, Desktop, self-hosting | Completado (Rust: validado solo en CI) | `4893cdf`, `e357cb3` | Self-hosting `accepted`; catálogo Desktop con harnesses; CI con lock y self-hosting |
-| Documentación | Completado | (commit de documentación) | README, guía, agentes, contrato CLI, ADR, INSTALL |
-| Revisión final y PR | En curso | | |
+| Documentación | Completado | `430989f` | README, guía, agentes, contrato CLI, ADR, INSTALL |
+| Revisión independiente y correcciones | Completado | `61c7c8a` | 2 revisores de solo lectura; 1 crítico, 3 altos y varios medios corregidos con pruebas adversariales (`tests/test_harness_security.py`) |
+| PR | Borrador abierto (#22, sin fusionar) | | CI sobre `61c7c8a`: ver el PR |
 
 ## Métricas medidas (Windows 11, Python 3.12, 2026-12-15)
 
 | Métrica | Valor | Método |
 | --- | --- | --- |
-| Pruebas | 376 OK, 9 omitidas (línea base 285 OK, 7 omitidas) | `python -m unittest discover -s tests` |
-| Duración de la suite | 90–102 s | 4 ejecuciones completas |
+| Pruebas | 389 OK, 9 omitidas (línea base 285 OK, 7 omitidas) | `python -m unittest discover -s tests` |
+| Duración de la suite | 90–109 s | 5 ejecuciones completas |
 | `verify --no-commands` sobre SYNCODE (validadores integrados) | 1,6–1,9 s | 3 ejecuciones |
-| Self-hosting completo (incluye la suite como comando) | `accepted`, comando de pruebas 97,97 s | `syncode verify --project .` con home temporal |
+| Self-hosting completo (incluye la suite como comando) | `accepted` y gate `accepted` en `61c7c8a`; comando de pruebas 105,91 s | `syncode verify --project .` con home temporal |
 | `gate` | 0,9 s | 1 ejecución |
 | Determinismo de `resolve` | JSON idéntico byte a byte en 2 ejecuciones | `sha256sum` |
 | Tamaño | 2 544 líneas nuevas de núcleo (7 módulos) y 1 099 de pruebas de harness | `wc -l` |
@@ -52,6 +53,8 @@ Ninguna bloqueante. Para el propietario: licencia; si se versiona `.codex/hooks.
 - Detectado por self-hosting: una verificación concurrente con escrituras en el árbol devolvió `incomplete` («files changed while verifying»), que es el comportamiento correcto; repetida sin escrituras, `accepted`.
 - Detectado por ejecución real de Claude Code: el mensaje del hook `Stop` no daba un comando ejecutable; corregido en `e357cb3` con una prueba de regresión.
 
+- Detectado por la revisión independiente (corregido en `61c7c8a`): un ejecutable plantado en el repositorio podía ejecutarse en Windows, porque se buscaba primero en el directorio actual. Esta sesión no era vulnerable, porque Claude Code define `NoDefaultCurrentDirectoryInExePath`, pero un entorno normal sí.
+
 ## Próxima acción
 
-Revisión independiente del diff completo, verificación final sobre el SHA entregado, PR en borrador contra `main` (sin fusionar) y estado de CI.
+Decisión del propietario sobre el PR #22: revisión humana y fusión (no la realiza el agente). Pendientes: verificar el hook `Stop` de Codex con un agente real y mover los respaldos de proyecto fuera del árbol de trabajo.
