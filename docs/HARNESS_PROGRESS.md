@@ -64,4 +64,4 @@ Ninguna bloqueante. Para el propietario: licencia; si se versiona `.codex/hooks.
 
 ## Próxima acción
 
-La remediación de la auditoría de hardening está completa: [HARNESS_HARDENING_RESULT.md](HARNESS_HARDENING_RESULT.md) (veredicto **GO condicionado**). Siguen pendientes la ejecución nativa de los hooks endurecidos con un perfil autenticado por el propietario ([procedimiento](HARNESS_AGENTS.md#pendiente-y-procedimiento-manual)), la revalidación de Codex y la decisión de fusión del propietario. El PR #22 sigue en borrador.
+La [remediación de la auditoría](HARNESS_HARDENING_RESULT.md) fue revalidada de forma independiente sobre `2e707b1e5c17619827d171e713f513fb14f33f69`. El PR #22 está abierto y fuera de borrador. La recomendación de fusión es **NO-GO** por RV-01, la procedencia de las supresiones del check bloqueado fuera del vínculo de evidencia. La [revalidación](HARNESS_HARDENING_REVALIDATION.md) registra las comprobaciones, la CI del SHA y el procedimiento nativo pendiente para perfiles autenticados por su propietario.
