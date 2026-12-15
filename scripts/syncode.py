@@ -85,7 +85,7 @@ def cmd_harness(args) -> tuple[str, dict]:
     if args.action == "show":
         harness = registry.get(args.id)
         summary = harness.summary()
-        print(f"{harness.id} {harness.version} [{harness.layer}] — {harness.title}")
+        print(f"{harness.id} {harness.version} [{harness.layer}] - {harness.title}")
         print(f"  {harness.description}")
         if harness.applies_when:
             print(f"  appliesWhen: {json.dumps(harness.applies_when)}")
@@ -140,7 +140,7 @@ def cmd_verify(args) -> tuple[str, dict]:
     verdict = document["acceptance"]
     print(f"Project: {root}")
     _print_checks(document["checks"])
-    print(f"Acceptance: {verdict['state'].upper()} — {verdict['reason']}")
+    print(f"Acceptance: {verdict['state'].upper()} - {verdict['reason']}")
     if trust["state"] in ("not-approved", "changed"):
         print("Project commands are not approved; review them with `syncode trust`.")
     print(f"Evidence: {path}" if path else "Evidence: not recorded (--no-record)")

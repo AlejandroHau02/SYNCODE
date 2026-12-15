@@ -1,5 +1,7 @@
 # Registro de skills y baselines
 
+> **Congelado desde SYNCODE 0.5.0** ([ADR-0011](../docs/ADR-0011.md)): experimental, fuera del catálogo activo y sin nuevas funcionalidades; el manifiesto de skills externas sigue vacío. El catálogo activo son los harnesses ([HARNESS_GUIDE.md](../docs/HARNESS_GUIDE.md)).
+
 v0.1 includes four first-party skills; this registry **does not fetch or execute external sources**.
 
 ## Trusted baselines for local upgrades

@@ -1,4 +1,15 @@
-# Instalación y upgrades del Hub (v0.2–v0.3)
+# Instalación, actualización y rollback de SYNCODE
+
+## SYNCODE 0.5.0 — Harness Foundation
+
+- El bloque global (`<!-- ai-engineering-hub:start/end -->`) se genera ahora desde los **harnesses globales** (`harnesses/`) e incluye el comando de verificación de esta instalación. Tras actualizar el checkout, `python scripts/sync.py --target both` propone un `UPDATE` del bloque (con respaldo); el número de archivos instalados no cambia (2 instrucciones + 10 skills).
+- Si el registro de harnesses no coincide con su lock (`registry-integrity`), el instalador no escribe nada.
+- Uso por proyecto, aprobación de comandos, evidencia y desinstalación por proyecto: [HARNESS_GUIDE.md](HARNESS_GUIDE.md).
+- Los especialistas (`--specialists`) y `--approved-skills` siguen funcionando, pero son **heredados** y quedan fuera del catálogo activo ([ADR-0011](ADR-0011.md)).
+
+---
+
+Histórico v0.2–v0.3 (sigue vigente para la instalación global):
 
 Requiere **Python 3.10+**, un checkout local del repositorio y Claude Code o Codex instalados independientemente.
 
@@ -11,7 +22,7 @@ python scripts/sync.py --target both --apply
 
 El primer comando solo muestra el plan. El segundo escribe **únicamente tras tu autorización**, y hace copias de seguridad de los archivos que cambie. Puedes elegir `--target claude` o `--target codex`.
 
-Ubicaciones globales: `~/.claude/CLAUDE.md`, `~/.codex/AGENTS.md`, `~/.claude/skills/` y `~/.agents/skills/`. El Hub no agrega archivos a los proyectos.
+Ubicaciones globales: `~/.claude/CLAUDE.md`, `~/.codex/AGENTS.md`, `~/.claude/skills/` y `~/.agents/skills/`. La instalación global no agrega archivos a los proyectos; solo `syncode project apply`, ejecutado explícitamente en un proyecto, escribe su bloque gestionado y, con `--hooks`, sus hooks locales.
 
 ## Nueva skill de auditoría AppSec
 

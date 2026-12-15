@@ -1,5 +1,7 @@
 # Skill Scout — guía inicial (v0.3 experimental)
 
+> **Congelado desde SYNCODE 0.5.0** ([ADR-0011](ADR-0011.md)): experimental, fuera del catálogo activo y sin nuevas funcionalidades; el manifiesto de skills externas sigue vacío. El catálogo activo son los harnesses ([HARNESS_GUIDE.md](HARNESS_GUIDE.md)).
+
 Skill Scout **no instala skills**. Permite buscar repositorios, localizar archivos `SKILL.md` reales y realizar una revisión estática y limitada sobre el archivo y sus acompañantes, fijando el origen a un commit.
 
 Requisitos: Python 3.10+, acceso a la API pública de GitHub. No requiere paquetes adicionales ni tokens. Para ejecutar las pruebas completas del repositorio se recomienda Python 3.11+.

@@ -17,23 +17,41 @@ Transformar SYNCODE en una infraestructura local-first de Harness Engineering (S
 
 | Bloque | Estado | Commit | Evidencia |
 | --- | --- | --- | --- |
-| SYNCODE-00 Auditoría y plan | Completado | (este commit) | Línea base: 285 pruebas OK, 7 omitidas (symlinks en Windows) |
-| B1 Fundamentos y migración | Pendiente | | |
-| B2 Harness Registry | Pendiente | | |
-| B3 Harness Runtime | Pendiente | | |
-| B4 Integración con agentes | Pendiente | | |
-| B5 Ciclo de vida | Pendiente | | |
-| B6 CLI, Desktop, self-hosting | Pendiente | | |
-| Revisión final y PR | Pendiente | | |
+| SYNCODE-00 Auditoría y plan | Completado | `251bdf8` | Línea base: 285 pruebas OK, 7 omitidas (symlinks en Windows) |
+| B1 Fundamentos y migración | Completado | `251bdf8`, `4893cdf` | `core/` y `adapters/` migrados a `harnesses/engineering-core/` (`git mv`); especialistas y Skill Scout fuera del catálogo activo |
+| B2 Harness Registry | Completado | `4893cdf` | 9 harnesses con lock SHA-256; `tests/test_harness_registry.py` |
+| B3 Harness Runtime | Completado | `4893cdf` | Resolución, composición, verify, evidencia y gate; `test_harness_runtime.py` y `test_harness_evidence.py` |
+| B4 Integración con agentes | Completado (Codex Stop: simulado) | `4893cdf`, `e357cb3` | Ejecuciones reales de Claude Code 2.1.347 y Codex 0.171.0 ([HARNESS_AGENTS.md](HARNESS_AGENTS.md)) |
+| B5 Ciclo de vida | Completado | `b7a405b`, `4893cdf` | Transacciones parametrizadas por `Scope`; `test_harness_project.py` (idempotencia, conflictos, recuperación, desinstalación, enlaces) |
+| B6 CLI, Desktop, self-hosting | Completado (Rust: validado solo en CI) | `4893cdf`, `e357cb3` | Self-hosting `accepted`; catálogo Desktop con harnesses; CI con lock y self-hosting |
+| Documentación | Completado | (commit de documentación) | README, guía, agentes, contrato CLI, ADR, INSTALL |
+| Revisión final y PR | En curso | | |
+
+## Métricas medidas (Windows 11, Python 3.12, 2026-12-15)
+
+| Métrica | Valor | Método |
+| --- | --- | --- |
+| Pruebas | 376 OK, 9 omitidas (línea base 285 OK, 7 omitidas) | `python -m unittest discover -s tests` |
+| Duración de la suite | 90–102 s | 4 ejecuciones completas |
+| `verify --no-commands` sobre SYNCODE (validadores integrados) | 1,6–1,9 s | 3 ejecuciones |
+| Self-hosting completo (incluye la suite como comando) | `accepted`, comando de pruebas 97,97 s | `syncode verify --project .` con home temporal |
+| `gate` | 0,9 s | 1 ejecución |
+| Determinismo de `resolve` | JSON idéntico byte a byte en 2 ejecuciones | `sha256sum` |
+| Tamaño | 2 544 líneas nuevas de núcleo (7 módulos) y 1 099 de pruebas de harness | `wc -l` |
+| Omisiones | 9 pruebas que requieren crear symlinks (privilegio no disponible en Windows sin modo desarrollador) | — |
+
+No se miden tasas de éxito de agentes: no hay muestra suficiente para una cifra honesta.
 
 ## Decisiones pendientes
 
-Ninguna bloqueante.
+Ninguna bloqueante. Para el propietario: licencia; si se versiona `.codex/hooks.json` en proyectos (contiene rutas locales).
 
 ## Fallos identificados
 
-- Preexistente (entorno): `cargo test` local falla con `can't find crate` por artefactos corruptos en `desktop/src-tauri/target/`; se ejecuta un `cargo clean` completo.
+- Entorno: `cargo test` local falla con `can't find crate for cssparser/phf` incluso tras un `cargo clean` completo; `target/debug/deps` no llega a crearse, lo que se atribuye al sandbox de la sesión. No se eludió. Rust (catálogo y bundle) se valida en el job Windows de CI.
+- Detectado por self-hosting: una verificación concurrente con escrituras en el árbol devolvió `incomplete` («files changed while verifying»), que es el comportamiento correcto; repetida sin escrituras, `accepted`.
+- Detectado por ejecución real de Claude Code: el mensaje del hook `Stop` no daba un comando ejecutable; corregido en `e357cb3` con una prueba de regresión.
 
 ## Próxima acción
 
-B1/B2: crear `harnesses/` (engineering-core migrado desde `core/` y `adapters/`), esquema y registro con lock de integridad.
+Revisión independiente del diff completo, verificación final sobre el SHA entregado, PR en borrador contra `main` (sin fusionar) y estado de CI.

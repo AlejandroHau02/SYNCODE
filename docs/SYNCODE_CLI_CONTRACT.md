@@ -170,8 +170,21 @@ Solo lectura: sin escrituras, sin red ni subprocesos. Respuesta: `schemaVersion:
   - nombres de hasta 64 caracteres y descripciones de hasta 200, sin caracteres de control, bidi ni surrogates;
   - hasta 100 entradas por carpeta y 256 KiB en total.
 - El estado instalado por cliente **no** forma parte de esta respuesta: lo informa Doctor.
+- **0.5.0 (aditivo):** `harnesses[]`, el catálogo activo, con `id`, `version`, `layer` (`global` o `domain`), `title`, `description`, `skills[]` y `checks[]` (`{id, severity, locked}`). Si el lock del registro no coincide, la respuesta es un error `registry-integrity`. Los especialistas añaden `legacy: true`. Un cliente anterior que ignore estos campos sigue funcionando.
 
 Código de salida: `0` correcto; `1` error (incluidos argumentos inválidos en modo JSON).
+
+## CLI de harnesses (`syncode.py`, 0.5.0)
+
+```powershell
+python scripts/syncode.py <harness|discover|resolve|verify|gate|trust|project|diagnose> --format json [--project DIR] [--home DIR]
+```
+
+Mismo sobre (`schemaVersion: 1`, `product`, `status`, `error`) y las mismas reglas del modo JSON. `status` vale `ok` en las consultas; en `verify`, el estado de aceptación (`accepted`, `rejected` o `incomplete`); en `gate`, el veredicto (`accepted`, `rejected`, `incomplete`, `stale`, `no-evidence` o `invalid`); en `project`, `planned`, `applied`, `unchanged`, `recovered` o `no-pending-transaction`. Campos principales: `harnesses`/`checks`/`params` (resolve), `evidence` y `evidencePath` (verify), `gate` (gate), `trust` (trust), `project` (project) y `diagnose` (diagnose).
+
+Códigos de salida: `0` correcto o aceptado; `3` verificación o gate no aceptados; `1` error. `syncode.py hook stop|guard` no usa este contrato: implementa el protocolo de hooks de los agentes (JSON por stdin; `2` bloquea, con el motivo en stderr).
+
+La evidencia (`.syncode/evidence/latest.json`) es un documento firmado (`mac: hmac-sha256:…`) con `binding` (versión de SYNCODE, proyecto, huella de configuración, lock del registro, harnesses y huella del contenido), `checks[]`, `acceptance` y `trust`. Es local: no debe versionarse ni transmitirse.
 
 ## Recuperación desde Desktop (Fase 3)
 
