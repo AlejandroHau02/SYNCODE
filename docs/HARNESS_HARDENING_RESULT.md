@@ -1,6 +1,6 @@
 # SYNCODE-01-HARDENING · Resultado de la remediación
 
-> **Estado actual:** ver la sección [Cierre de integridad de evidencias](#cierre-de-integridad-de-evidencias-revalidación-rv-01rv-05), que corrige los hallazgos de la [revalidación independiente](HARNESS_HARDENING_REVALIDATION.md) sobre `2e707b1` y sustituye el veredicto anterior.
+> **Estado actual:** ver la sección [Cierre de RG-01](#cierre-de-rg-01-intención-de-propiedad-tras-un-fallo), que corrige el único hallazgo del [release gate independiente](HARNESS_RELEASE_GATE.md) sobre `0a429b5`. Antes de ella, la sección [Cierre de integridad de evidencias](#cierre-de-integridad-de-evidencias-revalidación-rv-01rv-05) corrige la [revalidación](HARNESS_HARDENING_REVALIDATION.md) sobre `2e707b1`.
 
 Remediación de los hallazgos de la [auditoría independiente](HARNESS_HARDENING_AUDIT.md) según el [plan](HARNESS_HARDENING_PLAN.md). Rama `feat/syncode-harness-foundation`, PR #22 (borrador, sin fusionar).
 
@@ -249,3 +249,69 @@ La decisión de fusión corresponde al propietario.
 | Cada commit deja la evidencia `stale` | Consecuencia deliberada |
 | Un hook con otro intérprete o PATH que la sesión ve `stale` hasta verificar con el comando que indica | Consecuencia deliberada; falla cerrado |
 | Un archivo sin salto de línea final conserva el que se añadió | Declarado |
+
+## Cierre de RG-01 (intención de propiedad tras un fallo)
+
+El [release gate de Codex](HARNESS_RELEASE_GATE.md) sobre `0a429b5` dio **GO** a la integridad del núcleo y **GO condicionado** a la fusión, con un único hallazgo abierto: RG-01, P2. El documento se preservó en un commit propio (`a101f3c`). Corrección: `88fa69f`. El alcance se limita al ciclo de vida de proyecto; no cambia el sistema de evidencias ni el motor transaccional.
+
+### Causa raíz
+
+Dos defectos del mismo manejador de error en `harness_project.run`:
+
+1. **Escritura fuera del bloqueo y sin comparar.** Tras un lote fallido, el manejador publicaba la propiedad leída al inicio de la operación. Lo hacía después de que la transacción liberara su bloqueo y sin comprobar que el registro siguiera conteniendo su propia intención. Otra operación que registrara propiedad entretanto quedaba sobrescrita.
+2. **Progreso del lote de solo borrados.** En un lote sin escrituras, el informe de la transacción sigue en `not-started` aunque el paso posterior al commit ya haya borrado archivos. El manejador lo trataba como «nada cambió» y descartaba la intención, mientras el registro seguía reclamando la ruta. `recover` no encontraba nada y la siguiente desinstalación borraba un archivo recreado por el usuario.
+
+### Corrección
+
+Usa el mecanismo transaccional existente: el bloqueo del proyecto y la intención durable del registro.
+
+| Invariante | Cómo se cumple |
+| --- | --- |
+| Una operación no sobrescribe la intención pendiente de otra | Una operación fallida retira su intención solo bajo el bloqueo del proyecto y solo si el registro contiene exactamente esa intención; si no, la deja para `project recover` |
+| Una nueva operación no continúa sobre una intención pendiente | `plan`, `apply` y `uninstall` responden `transaction-pending` mientras haya una intención; solo `project recover` la resuelve |
+| La planificación no tiene efectos secundarios | Con una intención pendiente, `plan` se rechaza sin tocar archivos ni registro |
+| La propiedad es coherente tras una interrupción | Desde que empieza el paso posterior al commit, la intención se conserva (`recovery-required`) aunque el lote no tuviera escrituras |
+| La recuperación es idempotente | Una segunda llamada a `recover` devuelve `no-pending-transaction` |
+| La desinstalación no elimina un archivo recreado por el usuario | La recuperación nunca borra |
+| Con propiedad ambigua, se conserva el archivo y se informa del conflicto | Un archivo cuya eliminación estaba prevista y sigue presente se conserva, deja de reclamarse y se informa en `kept` (`KEEP` en texto), **aunque sus bytes coincidan** con los que SYNCODE iba a eliminar |
+
+Cambio de contrato: `project recover` añade `kept[]` y `lifecycle.recover` devuelve `(outcome, kept)`. Además, `apply` y `uninstall` ya no completan automáticamente una intención pendiente: piden `project recover`.
+
+### Reproducciones antes/después
+
+Script independiente con homes y proyectos temporales:
+
+| Caso | `0a429b5` | Corregido |
+| --- | --- | --- |
+| 1. A falla y hace rollback; B aplica entre el retorno de la transacción de A y su manejador | B `applied`; registro `[]` con `CLAUDE.md` presente (**propiedad perdida**) | B `transaction-pending`; A retira solo su intención; el reintento de B da `applied` con registro `["CLAUDE.md"]` |
+| 2. Desinstalación de solo borrados; falla la publicación final tras el borrado | Intención descartada, registro `["AGENTS.md"]`, `recover` → `None`; el `AGENTS.md` del usuario (4 bytes de blancos) **se borró** en la siguiente desinstalación | `recovery-required` con la intención conservada; `recover` → `ownership-completed`; el archivo del usuario se conserva |
+
+### Regresiones
+
+`FailedIntentTests` (8) en `tests/test_harness_lifecycle.py`:
+
+- operación en la ventana tras el fallo de otra: se rechaza y luego aplica correctamente (caso 1)
+- `recover` y una aplicación en la ventana: la propiedad publicada se conserva y la desinstalación posterior sigue eliminando el archivo propio
+- otra operación deja su propia intención en la ventana: el manejador fallido no la descarta
+- no se puede tomar el bloqueo para retirar la intención: queda pendiente y `recover` hace rollback (idempotente)
+- lote de solo borrados (caso 2): conserva la intención, `status` → `pending-recovery`, `recover` completa y es idempotente, y el archivo del usuario se conserva
+- archivo recreado con **los mismos bytes** antes de `recover`: se conserva y se informa en `kept`
+- desinstalación interrumpida antes de borrar: la recuperación no borra
+- `plan`, `apply` y `uninstall` sobre una intención pendiente: `transaction-pending`, sin cambios
+
+**Controles de mutación.** Cada una de estas mutaciones hace fallar al menos una prueba:
+
+- quitar la comparación de la intención
+- retirarla sin bloqueo
+- ignorar el progreso del lote de solo borrados
+- hacer que la recuperación borre
+
+### Validación
+
+| Comprobación | Resultado |
+| --- | --- |
+| Reproducciones antes/después | Ver la tabla anterior |
+| Ciclo de vida, proyecto y transacciones | 72 pruebas OK (2 omitidas) más las nuevas |
+| L1 local | Lock vigente; validadores integrados correctos; `incomplete` solo por comandos `blocked` (esperado) |
+| Suite local (Windows 11, Python 3.12) | 495 pruebas OK, 11 omitidas |
+| CI y self-hosting sobre el SHA publicado | Ver «CI» más abajo |

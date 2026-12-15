@@ -36,6 +36,8 @@ Transformar SYNCODE en una infraestructura local-first de Harness Engineering (S
 | Resultado de la remediación | Completado | ver PR | [HARNESS_HARDENING_RESULT.md](HARNESS_HARDENING_RESULT.md) |
 | Revalidación independiente (Codex) | Recibida: NO-GO por RV-01 | `0257750` | [HARNESS_HARDENING_REVALIDATION.md](HARNESS_HARDENING_REVALIDATION.md) |
 | Cierre de integridad de evidencias (RV-01..RV-05) | Completado | `0dbc413` y siguientes | Reproducciones antes/después; `tests/test_harness_binding.py`, `OwnershipRecoveryTests`, `DrainCancellationTests`; revisión transversal independiente |
+| Release gate independiente (Codex) | Recibido: núcleo GO, fusión GO condicionado (RG-01) | `a101f3c` | [HARNESS_RELEASE_GATE.md](HARNESS_RELEASE_GATE.md) |
+| Cierre de RG-01 | Completado | `88fa69f` | Reproducciones antes/después; `FailedIntentTests` (8) con controles de mutación |
 
 ## Métricas medidas (Windows 11, Python 3.12, 2026-12-15)
 
@@ -66,4 +68,7 @@ Ninguna bloqueante. Para el propietario: licencia; si se versiona `.codex/hooks.
 
 ## Próxima acción
 
-El [release gate independiente](HARNESS_RELEASE_GATE.md) sobre `0a429b515ee98bd496df9bde19cf0cb5139dcb49` dio **GO** para la integridad del núcleo y **GO condicionado** para fusionar. Los cinco P1 anteriores pasan. Queda RG-01, una corrección puntual de propiedad en la ruta de fallo del ciclo de vida. La E2E nativa de hooks y la decisión de fusión corresponden al propietario.
+El [release gate independiente](HARNESS_RELEASE_GATE.md) sobre `0a429b5` dio GO al núcleo y condicionó la fusión a RG-01. RG-01 está [cerrado](HARNESS_HARDENING_RESULT.md#cierre-de-rg-01-intención-de-propiedad-tras-un-fallo). Pendiente, a cargo del propietario:
+
+- La E2E nativa de los hooks con perfiles autenticados.
+- La decisión de fusión.
