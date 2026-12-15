@@ -177,14 +177,14 @@ Código de salida: `0` correcto; `1` error (incluidos argumentos inválidos en m
 ## CLI de harnesses (`syncode.py`, 0.5.0)
 
 ```powershell
-python scripts/syncode.py <harness|discover|resolve|verify|gate|trust|project|diagnose> --format json [--project DIR] [--home DIR]
+python scripts/syncode.py <harness|discover|resolve|inspect|verify|gate|trust|project|diagnose> --format json [--project DIR] [--home DIR]
 ```
 
-Mismo sobre (`schemaVersion: 1`, `product`, `status`, `error`) y las mismas reglas del modo JSON. `status` vale `ok` en las consultas; en `verify`, el estado de aceptación (`accepted`, `rejected` o `incomplete`); en `gate`, el veredicto (`accepted`, `rejected`, `incomplete`, `stale`, `no-evidence` o `invalid`); en `project plan|apply|uninstall`, `planned`, `applied` o `unchanged`; en `project recover`, `recovered` o `no-pending-transaction`; `project init` y `project status` responden `ok`. Campos principales: `harnesses`/`checks`/`params` (resolve), `evidence` y `evidencePath` (verify), `gate` (gate), `trust` (trust), `project` (project plan/apply/uninstall/status), `created` (project init), `outcome` (project recover) y `diagnose` (diagnose). Las opciones no admiten abreviaturas.
+Mismo sobre (`schemaVersion: 1`, `product`, `status`, `error`) y las mismas reglas del modo JSON. `status` vale `ok` en las consultas; en `verify`, el estado de aceptación (`accepted`, `rejected` o `incomplete`); en `gate`, el veredicto (`accepted`, `rejected`, `incomplete`, `stale`, `no-evidence` o `invalid`); en `project plan|apply|uninstall`, `planned`, `applied` o `unchanged`; en `project recover`, `recovered` o `no-pending-transaction`; `project init`, `project status` e `inspect` responden `ok`. Campos principales: `root`, `foundBy`, `summary` (`acceptance: "not-evaluated"`, `testsRun: false`, `requiredFindings`, `inventoryComplete`, `commandsDeclared`), `inspection` y `gate` (inspect); `harnesses`/`checks`/`params` (resolve), `evidence` y `evidencePath` (verify), `gate` (gate), `trust` (trust), `project` (project plan/apply/uninstall/status; en plan/apply/uninstall incluye `fingerprint` con formato `syncode-project-plan-v1:sha256:<64 hex>`, `removals`, `removed`, `keptEmpty` y `backupDir`), `created` (project init), `outcome` (project recover) y `diagnose` (diagnose). Las opciones no admiten abreviaturas.
 
-Códigos de salida: `0` correcto o aceptado; `3` verificación o gate no aceptados; `1` error. `syncode.py hook stop|guard` no usa este contrato: implementa el protocolo de hooks de los agentes (JSON por stdin; `2` bloquea, con el motivo en stderr).
+Códigos de salida: `0` correcto o aceptado; `3` verificación o gate no aceptados; `1` error. `project plan|apply|uninstall` aceptan `--expect-plan <huella>`: con una huella distinta del plan actual responden `stale-plan` sin escribir; bajo el bloqueo del proyecto el plan se reconstruye y se compara de nuevo (`stale-plan`), y una operación concurrente es `lock-busy`. `syncode.py hook stop|guard|session` no usa este contrato: implementa el protocolo de hooks de los agentes (JSON por stdin; `2` bloquea, con el motivo en stderr). `hook session` nunca bloquea: imprime contexto en stdout y sale con `0`. Un hook `stop` sin directorio de proyecto utilizable sale con `2` y un diagnóstico de configuración.
 
-La evidencia (`.syncode/evidence/latest.json`) es un documento firmado (`mac: hmac-sha256:…`) con `binding` (versión de SYNCODE, proyecto, huella de configuración, lock del registro, harnesses y huella del contenido), `checks[]`, `acceptance` y `trust`. Es local: no debe versionarse ni transmitirse.
+La evidencia (`.syncode/evidence/latest.json`, `schemaVersion: 2`) es un documento firmado (`mac: hmac-sha256:…`) con `binding` (versión de SYNCODE, proyecto, huella de configuración, lock del registro, harnesses, descriptor del inventario y `content` con `algorithm`, `digest`, `complete`, `consistent`), `informative.gitHead`, `checks[]`, `acceptance` (con `view` cuando la vista cambió durante la verificación) y `trust`. La evidencia de esquema 1 se lee, pero el gate la considera `stale`. Es local: no debe versionarse ni transmitirse.
 
 ## Recuperación desde Desktop (Fase 3)
 
@@ -201,6 +201,8 @@ Respuesta: `schemaVersion: 1`, `product`, `status` (`planned`, `unchanged`, `rem
 ## Compatibilidad de esta revisión
 
 Se mantiene `schemaVersion: 1` porque los cambios son aditivos para los consumidores existentes:
+
+- Endurecimiento de harnesses (SYNCODE-01-HARDENING): comando nuevo `inspect`, evento de hook `session`, opción `--expect-plan` en `project`, campos nuevos en `project` y evidencia de esquema 2 (archivo local, no parte del sobre JSON). Cambios de comportamiento: un hook `stop` mal configurado bloquea (`2`) en lugar de permitir; las aprobaciones de comandos anteriores deben repetirse (algoritmo 2); `trust` con un almacén ilegible responde `integrity-mismatch`.
 
 - Fase 3: comando nuevo `catalog.py --format json`, de solo lectura. Sin cambios en `sync.py` ni en Doctor.
 - Fase 2A: opción nueva `--preview` (dry-run explícito, excluyente con `--apply`/`--recover`) y campos nuevos `target` y `component` en `changes[]`. La huella no cambia.
