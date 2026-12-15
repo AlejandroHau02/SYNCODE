@@ -72,8 +72,11 @@ class ApplyTests(LifecycleCase):
         self.assertIn("echo user-stop", commands)
         self.assertTrue(any("syncode.py" in c and "hook stop" in c for c in commands))
         self.assertEqual(settings["hooks"]["PostToolUse"], USER_SETTINGS["hooks"]["PostToolUse"])
-        self.assertTrue(list(self.project.glob("AGENTS.md.bak.*")))
-        self.assertTrue(list((self.project / ".claude").glob("settings.local.json.bak.*")))
+        # HD-07: backups live in the private store, never in the working tree.
+        self.assertFalse(list(self.project.rglob("*.bak.*")))
+        store = lifecycle.scope_for(self.home, self.project).backup_dir
+        self.assertTrue(list(store.glob("AGENTS.md.bak.*")))
+        self.assertTrue(list((store / ".claude").glob("settings.local.json.bak.*")))
 
     def test_update_after_configuration_change(self):
         self.proj("apply")
@@ -161,7 +164,8 @@ class RecoveryTests(LifecycleCase):
         with patch.object(lifecycle, "write_with_backup", crash), \
                 patch.object(transaction, "_rollback", side_effect=RuntimeError("power loss")):
             with self.assertRaises(KeyboardInterrupt):
-                lifecycle.run(self.project, ("codex",), hooks=False, uninstall=False, apply=True)
+                lifecycle.run(self.project, ("codex",), hooks=False, uninstall=False, apply=True,
+                              home=self.home)
         self.assertTrue((self.project / ".syncode" / "transaction").exists())
         code, doc = self.run_project("project", "status")
         self.assertEqual(doc["project"]["transaction"], "pending-recovery")

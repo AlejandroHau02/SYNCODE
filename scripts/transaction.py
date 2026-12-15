@@ -54,6 +54,10 @@ class Scope:
     lock_file: str
     allowed: object            # callable(str) -> bool, POSIX path relative to the root
     created_roots: tuple
+    # Where final backups go. None (home scope): next to the destination, as
+    # before. A project scope uses a private per-project folder in the SYNCODE
+    # home, so backups never land in the repository's working tree.
+    backup_dir: "Path | None" = None
 
 
 class TransactionError(SyncodeError):
@@ -319,14 +323,22 @@ def _new_dirs(path: Path, home: Path) -> list[str]:
     return dirs
 
 
-def _backups(data: dict, directory: Path, home: Path, ensure_safe) -> None:
-    """Preserve old versions in conventional .bak.* paths on successful apply."""
+def _backup_path(record: dict, home: Path, scope: "Scope | None") -> tuple[Path, Path]:
+    """(backup path, base it must stay inside) for a journal record."""
+    if scope is not None and scope.backup_dir is not None:
+        parent = PurePosixPath(record["path"]).parent
+        return scope.backup_dir / Path(*parent.parts) / record["backup"], scope.backup_dir
+    return (home / Path(record["path"])).with_name(record["backup"]), home
+
+
+def _backups(data: dict, directory: Path, home: Path, ensure_safe,
+             scope: "Scope | None" = None) -> None:
+    """Preserve old versions as .bak.* files on successful apply."""
     for index, item in enumerate(data["entries"]):
         if item["snapshot"] is None:
             continue
-        dest = home / Path(item["path"])
-        backup = dest.with_name(item["backup"])
-        ensure_safe(backup, home)
+        backup, base = _backup_path(item, home, scope)
+        ensure_safe(backup, base)
         if backup.exists():
             raise TransactionError(
                 f"Backup path already exists: {backup}",
@@ -339,17 +351,32 @@ def _backups(data: dict, directory: Path, home: Path, ensure_safe) -> None:
                 "Snapshot hash changed before final backup",
                 code="integrity-mismatch",
             )
-        # Write a complete, separate copy in the workspace, then publish it
-        # atomically with an EXCLUSIVE hardlink. An interruption cannot leave
-        # a partially written final .bak file; the original snapshot stays
-        # separate and available for rollback.
-        prepared = directory / f"backup-ready-{index:04d}.bin"
-        with prepared.open("xb") as out:
-            out.write(original)
-            out.flush()
-            os.fsync(out.fileno())
-        os.chmod(prepared, item["originalMode"])
-        os.link(prepared, backup)
+        # Write a complete, separate copy, then publish it atomically with an
+        # EXCLUSIVE hardlink. An interruption cannot leave a partially written
+        # final .bak file; the original snapshot stays separate and available
+        # for rollback. An external backup folder gets its prepared copy in
+        # that same folder: a hardlink never crosses volumes.
+        if base is home:
+            prepared = directory / f"backup-ready-{index:04d}.bin"
+        else:
+            backup.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+            ensure_safe(backup, base)
+            prepared = backup.with_name(f".{backup.name}.ready")
+            if prepared.exists() and not is_link_or_reparse(prepared) and prepared.is_file():
+                prepared.unlink()  # left by an interrupted earlier attempt of this backup
+        try:
+            with prepared.open("xb") as out:
+                out.write(original)
+                out.flush()
+                os.fsync(out.fileno())
+            os.chmod(prepared, item["originalMode"] if base is home else 0o600)
+            os.link(prepared, backup)
+        finally:
+            if base is not home and prepared.exists():
+                prepared.unlink()
+        if base is not home and _sha(backup.read_bytes()) != item["oldSha256"]:
+            raise TransactionError(f"Backup verification failed: {backup}",
+                                   code="integrity-mismatch")
         print(f"BACKUP {backup}")
 
 
@@ -504,9 +531,10 @@ def _rollback(directory: Path, home: Path, ensure_safe,
                 raise TransactionError(
                     f"File has unrecognized changes; preserve journal and inspect: {dest}"
                 )
-        backup = (dest.with_name(record["backup"]) if record["backup"] else None)
-        if backup is not None:
-            ensure_safe(backup, home)
+        backup = None
+        if record["backup"]:
+            backup, base = _backup_path(record, home, scope)
+            ensure_safe(backup, base)
             if backup.exists() and _sha(backup.read_bytes()) != old_hash:
                 raise TransactionError(f"Backup file changed; manual recovery required: {backup}")
         actions.append((record, dest, original, action, backup))
@@ -684,7 +712,7 @@ def _apply_transaction_locked(changes, home: Path, verify_change, write_change, 
             if not destination.is_file() or _sha(destination.read_bytes()) != item["newSha256"]:
                 raise TransactionError(f"Post-write integrity mismatch: {destination}",
                                        code="integrity-mismatch")
-        _backups(journal, directory, home, ensure_safe)
+        _backups(journal, directory, home, ensure_safe, scope)
         journal["state"] = "committed"
         # The commit point is the atomic replacement inside _save_journal. A
         # later failure in that call (e.g. a POSIX directory fsync) is handled

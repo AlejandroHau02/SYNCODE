@@ -1,20 +1,27 @@
 """Project lifecycle: init, plan, apply, status, uninstall and recover.
 
 Writes only these project files, through the crash-recoverable transaction
-engine with its own scope (journal in ``.syncode/transaction``):
+engine with its own scope (journal in ``.syncode/transaction``, transient,
+ignored by Git and never inventoried):
 
 * ``CLAUDE.md`` / ``AGENTS.md``: a SYNCODE-owned managed block
-  (``<!-- syncode:harness:start/end -->``); everything outside it is preserved;
+  (``<!-- syncode:harness:start/end -->``); every byte outside it, including
+  CRLF line endings, is preserved;
 * ``.claude/settings.local.json`` / ``.codex/hooks.json`` (``--hooks``): only
   SYNCODE-owned hook handlers are added, replaced or removed.
 
-Plans are deterministic and idempotent; destinations are re-verified under the
-lock; modified files get ``.bak.*`` backups; uninstall removes only SYNCODE
-content and deletes a file only when nothing else remains in it.
+Backups of modified files and the record of files SYNCODE created live in the
+user's SYNCODE home (``<home>/.syncode/projects/<key>/``), never in the
+working tree. Plans have a fingerprint that ``--expect-plan`` binds to the
+apply; destinations are re-verified under the project lock; uninstall deletes
+a file only when SYNCODE created it and nothing else remains in it.
 """
 from __future__ import annotations
 
+from dataclasses import replace
+import hashlib
 import json
+import os
 from pathlib import Path
 
 from cli_contract import SyncodeError
@@ -22,17 +29,19 @@ from harness_adapters import (
     PROJECT_END, PROJECT_START, claude_hooks, codex_hooks, has_our_hooks, merge_hooks,
     project_block, strip_hooks, syncode_argv,
 )
+from harness_checks import STATE_GITIGNORE
 import harness_evidence as evidence
 import harness_runtime as runtime
 from path_safety import is_link_or_reparse
-from sync import Change, _read_existing, ensure_safe, verify_change, write_with_backup
-from transaction import Scope, TransactionError, TransactionReport, apply_planned_transaction
+from sync import Change, ensure_safe, verify_change, write_with_backup
+from transaction import (
+    Scope, TransactionError, TransactionReport, apply_planned_transaction, exclusive_home_lock,
+)
 import transaction
 
 INSTRUCTIONS = {"claude": "CLAUDE.md", "codex": "AGENTS.md"}
 HOOK_FILES = {"claude": ".claude/settings.local.json", "codex": ".codex/hooks.json"}
 MANAGED = frozenset(INSTRUCTIONS.values()) | frozenset(HOOK_FILES.values())
-from harness_checks import STATE_GITIGNORE  # noqa: E402  (also trusted by the inventory)
 CONFIG_TEMPLATE = {
     "schemaVersion": 1,
     "harnesses": {"enable": [], "disable": []},
@@ -41,6 +50,9 @@ CONFIG_TEMPLATE = {
     "commands": [],
 }
 MAX_MANAGED_BYTES = 1024 * 1024
+PLAN_PREFIX = "syncode-project-plan-v1:sha256:"
+STORE = ".syncode/projects"
+RECORD = "project.json"
 
 
 def _allowed(relative: str) -> bool:
@@ -51,28 +63,84 @@ PROJECT_SCOPE = Scope(".syncode/transaction", ".syncode/project.lock", _allowed,
                       (".claude", ".codex"))
 
 
+# --------------------------------------------------------------- private store
+def store_dir(home: Path, root: Path) -> Path:
+    """``<home>/.syncode/projects/<key>``: backups and ownership of one project."""
+    key = hashlib.sha256(evidence.project_key(root).encode("utf-8")).hexdigest()[:24]
+    return home / STORE / key
+
+
+def scope_for(home: Path, root: Path) -> Scope:
+    return replace(PROJECT_SCOPE, backup_dir=store_dir(home, root) / "backups")
+
+
+def _read_record(home: Path, root: Path) -> dict | None:
+    path = store_dir(home, root) / RECORD
+    ensure_safe(path, home)
+    if not path.is_file():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, ValueError):
+        raise SyncodeError(f"SYNCODE project record is corrupt: {path}",
+                           code="integrity-mismatch") from None
+    created = data.get("created") if isinstance(data, dict) else None
+    if not isinstance(created, list) or not all(isinstance(c, str) and c in MANAGED for c in created):
+        raise SyncodeError(f"SYNCODE project record has an unexpected structure: {path}",
+                           code="integrity-mismatch")
+    return {"root": str(root), "created": sorted(set(created))}
+
+
+def _write_record(home: Path, root: Path, created: set[str]) -> None:
+    path = store_dir(home, root) / RECORD
+    data = {"root": str(root), "created": sorted(created)}
+    evidence._atomic_write(path, home, (json.dumps(data, indent=2) + "\n").encode("utf-8"))
+
+
 # ----------------------------------------------------------------- managed text
+def _newline(text: str) -> str:
+    return "\r\n" if "\r\n" in text else "\n"
+
+
 def merge_block(existing: str, block: str) -> str:
+    """Insert or replace the managed block; bytes outside it are untouched.
+
+    The block adopts the file's newline style. Appending separates the block by
+    one blank line (and terminates a last line that had no newline).
+    """
     starts, ends = existing.count(PROJECT_START), existing.count(PROJECT_END)
     if starts != ends or starts > 1:
         raise SyncodeError("Malformed or repeated SYNCODE project markers; review manually",
                            code="managed-markers-invalid")
+    nl = _newline(existing)
+    block = block.replace("\r\n", "\n").replace("\n", nl)
     if not starts:
-        spacer = "\n\n" if existing and not existing.endswith("\n") else ("\n" if existing.strip() else "")
-        return existing + spacer + block
+        if not existing:
+            return block
+        return existing + (nl if existing.endswith("\n") else nl + nl) + block
     start, end = existing.index(PROJECT_START), existing.index(PROJECT_END)
     if end < start:
         raise SyncodeError("SYNCODE project markers are out of order",
                            code="managed-markers-invalid")
-    return existing[:start] + block.rstrip("\n") + existing[end + len(PROJECT_END):]
+    return existing[:start] + block.rstrip("\r\n") + existing[end + len(PROJECT_END):]
 
 
 def strip_block(existing: str) -> str:
+    """Remove the managed block and the separation SYNCODE added; keep the rest."""
     if PROJECT_START not in existing and PROJECT_END not in existing:
         return existing
-    merged = merge_block(existing, "")
-    # Remove the blank separation SYNCODE added; keep user text byte-for-byte otherwise.
-    return merged.rstrip("\n") + "\n" if merged.strip() else ""
+    merge_block(existing, "")  # validates the markers
+    nl = _newline(existing)
+    start, end = existing.index(PROJECT_START), existing.index(PROJECT_END)
+    before, after = existing[:start], existing[end + len(PROJECT_END):]
+    if after.startswith(nl):
+        after = after[len(nl):]
+    elif after.startswith("\n"):
+        after = after[1:]
+    if before.endswith(nl + nl):
+        before = before[:-len(nl)]
+    result = before + after
+    return result if result.strip() else ""
 
 
 def _load_json_object(path: Path, text: str) -> dict:
@@ -86,12 +154,13 @@ def _load_json_object(path: Path, text: str) -> dict:
     return data
 
 
-def _json_text(data: dict) -> str:
-    return json.dumps(data, indent=2, ensure_ascii=False) + "\n"
+def _json_text(data: dict, nl: str = "\n") -> str:
+    return (json.dumps(data, indent=2, ensure_ascii=False) + "\n").replace("\n", nl)
 
 
 # ------------------------------------------------------------------------- plan
 def _existing(root: Path, relative: str) -> tuple[str | None, str | None]:
+    """Exact text (no newline translation) and raw SHA-256, or (None, None)."""
     path = root / relative
     ensure_safe(path, root)
     if not path.exists():
@@ -99,7 +168,12 @@ def _existing(root: Path, relative: str) -> tuple[str | None, str | None]:
     if path.stat().st_size > MAX_MANAGED_BYTES:
         raise SyncodeError(f"{relative} exceeds {MAX_MANAGED_BYTES} bytes",
                            code="destination-conflict")
-    return _read_existing(path)
+    raw = path.read_bytes()
+    try:
+        return raw.decode("utf-8"), hashlib.sha256(raw).hexdigest()
+    except UnicodeError:
+        raise SyncodeError(f"{relative} is not UTF-8 text; SYNCODE will not rewrite it",
+                           code="destination-conflict") from None
 
 
 def _change(root: Path, relative: str, old: str | None, old_sha: str | None, new: str) -> Change | None:
@@ -110,74 +184,121 @@ def _change(root: Path, relative: str, old: str | None, old_sha: str | None, new
     return Change(root / relative, new, "UPDATE", old, old_sha)
 
 
+def _empty(relative: str, text: str) -> bool:
+    if relative in INSTRUCTIONS.values():
+        return not text.strip()
+    try:
+        return json.loads(text or "{}") == {}
+    except ValueError:
+        return False
+
+
 def build_plan(root: Path, agents: tuple[str, ...], hooks: bool, uninstall: bool,
-               hook_args: list[str]) -> tuple[list[Change], list[str]]:
-    """Return (changes, files_to_delete_if_empty_after_commit)."""
+               hook_args: list[str], created: set[str] | None = None
+               ) -> tuple[list[Change], list[str], list[str]]:
+    """Return (changes, removals, kept_empty).
+
+    ``removals``: files SYNCODE created that are empty after the plan and will
+    be deleted. ``kept_empty``: empty files of unknown ownership that are left.
+    """
     resolution = None
     if not uninstall:
         _, resolution = runtime.load(root)
+    created = created or set()
     changes: list[Change] = []
-    empties: list[str] = []
+    removals: list[str] = []
+    kept: list[str] = []
     argv = syncode_argv()
+
+    def after_uninstall(relative: str, text: str | None) -> None:
+        if text is None or not _empty(relative, text):
+            return
+        (removals if relative in created else kept).append(relative)
+
     for agent in agents:
         relative = INSTRUCTIONS[agent]
         old, old_sha = _existing(root, relative)
         if uninstall:
+            new = strip_block(old) if old is not None else None
             if old is not None:
-                new = strip_block(old)
                 change = _change(root, relative, old, old_sha, new)
                 if change:
                     changes.append(change)
-                    if not new:
-                        empties.append(relative)
+            after_uninstall(relative, new)
         else:
             change = _change(root, relative, old, old_sha,
                              merge_block(old or "", project_block(resolution)))
             if change:
                 changes.append(change)
         relative = HOOK_FILES[agent]
+        if not hooks and not uninstall:
+            continue  # plan/apply without --hooks never reads, adds nor removes hooks
         old, old_sha = _existing(root, relative)
         current = _load_json_object(root / relative, old) if old is not None else None
+        nl = _newline(old or "")
         if uninstall:
+            new = old
             if current is not None and has_our_hooks(current):
-                stripped = strip_hooks(current)
-                change = _change(root, relative, old, old_sha, _json_text(stripped))
+                new = _json_text(strip_hooks(current), nl)
+                change = _change(root, relative, old, old_sha, new)
                 if change:
                     changes.append(change)
-                    if not stripped:
-                        empties.append(relative)
+            after_uninstall(relative, new)
             continue
-        if not hooks:
-            continue  # plan/apply without --hooks never adds nor removes hooks
         ours = (claude_hooks if agent == "claude" else codex_hooks)(argv, hook_args)
         merged = merge_hooks(current or {}, ours)
         if current is not None and merged == current:
             continue
-        changes.append(_change(root, relative, old, old_sha, _json_text(merged)))
-    return changes, empties
+        changes.append(_change(root, relative, old, old_sha, _json_text(merged, nl)))
+    return changes, removals, kept
+
+
+def fingerprint(root: Path, agents, hooks: bool, uninstall: bool, hook_args,
+                changes: list[Change], removals: list[str]) -> str:
+    """Identity of exactly this batch (shown by plan, checked by --expect-plan)."""
+    ops = [{"kind": c.kind, "path": c.path.relative_to(root).as_posix(),
+            "newSha256": hashlib.sha256(c.content.encode("utf-8")).hexdigest(),
+            "oldSha256": c.old_sha256} for c in changes]
+    document = {"v": 1, "root": evidence.project_key(root), "agents": list(agents),
+                "hooks": bool(hooks), "uninstall": bool(uninstall), "hookArgs": list(hook_args),
+                "ops": ops, "remove": sorted(removals)}
+    raw = json.dumps(document, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+    return PLAN_PREFIX + hashlib.sha256(raw.encode("ascii")).hexdigest()
 
 
 def _prepare_state_dir(root: Path) -> None:
+    """Create ``.syncode/`` (needed for the lock file) without other writes."""
     state = root / ".syncode"
     if is_link_or_reparse(state):
         raise SyncodeError(f"Link not allowed: {state}", code="unsafe-path")
     ensure_safe(state / ".gitignore", root)
     state.mkdir(exist_ok=True)
-    ignore = state / ".gitignore"
-    if not ignore.exists():
-        ignore.write_text(STATE_GITIGNORE, encoding="utf-8", newline="\n")
 
 
-def _delete_if_empty(root: Path, relative: str) -> bool:
-    path = root / relative
-    ensure_safe(path, root)
-    if not path.is_file():
-        return False
-    raw = path.read_bytes()
-    if raw.strip() in (b"", b"{}"):
-        path.unlink()
+def _publish_exclusive(path: Path, base: Path, data: bytes) -> bool:
+    """Create ``path`` atomically only if absent (complete file or nothing)."""
+    ensure_safe(path, base)
+    temp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    ensure_safe(temp, base)
+    with open(temp, "xb") as handle:
+        handle.write(data)
+        handle.flush()
+        os.fsync(handle.fileno())
+    try:
+        os.link(temp, path)
         return True
-    return False
+    except FileExistsError:
+        return False
+    finally:
+        temp.unlink()
+
+
+def _ensure_state_ignore(root: Path) -> None:
+    """Under the project lock: ``.syncode/.gitignore`` keeps local state out of Git."""
+    ignore = root / ".syncode" / ".gitignore"
+    ensure_safe(ignore, root)
+    if not ignore.exists():
+        _publish_exclusive(ignore, root, STATE_GITIGNORE.encode("ascii"))
 
 
 def _describe(changes: list[Change], root: Path) -> list[dict]:
@@ -185,35 +306,63 @@ def _describe(changes: list[Change], root: Path) -> list[dict]:
 
 
 def run(root: Path, agents: tuple[str, ...], hooks: bool, uninstall: bool, apply: bool,
-        hook_args: list[str] | None = None) -> dict:
+        hook_args: list[str] | None = None, *, home: Path,
+        expect_plan: str | None = None) -> dict:
     hook_args = list(hook_args or [])
     workspace = root / PROJECT_SCOPE.work_dir
     if workspace.exists() or is_link_or_reparse(workspace):
         raise TransactionError("Unfinished project transaction; run `syncode project recover`",
                                code="transaction-pending")
-    changes, empties = build_plan(root, agents, hooks, uninstall, hook_args)
-    if not apply or not changes:
-        return {"status": "unchanged" if not changes else "planned",
-                "changes": _describe(changes, root), "applied": False, "removed": []}
+    record = _read_record(home, root)
+    created = set(record["created"]) if record else set()
+    changes, removals, kept = build_plan(root, agents, hooks, uninstall, hook_args, created)
+    planned = fingerprint(root, agents, hooks, uninstall, hook_args, changes, removals)
+    result = {"changes": _describe(changes, root), "removals": removals, "keptEmpty": kept,
+              "fingerprint": planned, "removed": [], "applied": False,
+              "backupDir": str(scope_for(home, root).backup_dir)}
+    if expect_plan is not None and expect_plan != planned:
+        raise SyncodeError("The project plan changed since it was reviewed; nothing was "
+                           "written. Review the current plan and confirm it again.",
+                           code="stale-plan")
+    if not apply or (not changes and not removals):
+        result["status"] = "unchanged" if not changes and not removals else "planned"
+        return result
     _prepare_state_dir(root)
+    scope = scope_for(home, root)
     report = TransactionReport()
 
     def locked_plan():
-        rebuilt, _ = build_plan(root, agents, hooks, uninstall, hook_args)
-        if _describe(rebuilt, root) != _describe(changes, root) or [
-                c.content for c in rebuilt] != [c.content for c in changes]:
+        rebuilt, again, _ = build_plan(root, agents, hooks, uninstall, hook_args, created)
+        if fingerprint(root, agents, hooks, uninstall, hook_args, rebuilt, again) != planned:
             raise SyncodeError("Project files changed while planning; nothing was written. "
                                "Review the plan again.", code="stale-plan")
+        _ensure_state_ignore(root)
         return rebuilt
 
     try:
         applied = apply_planned_transaction(locked_plan, root, verify_change, write_with_backup,
-                                            ensure_safe, report=report, scope=PROJECT_SCOPE)
+                                            ensure_safe, report=report, scope=scope)
     except TransactionError as error:
         raise _project_wording(error) from error
-    removed = [rel for rel in empties if _delete_if_empty(root, rel)]
-    return {"status": "applied", "changes": _describe(applied, root), "applied": True,
-            "removed": removed, "outcome": report.outcome}
+    result.update(changes=_describe(applied, root), applied=True, outcome=report.outcome)
+    # Ownership and removals under the same project lock, re-verifying bytes.
+    with exclusive_home_lock(root, ensure_safe, scope):
+        removed = []
+        for relative in removals:
+            path = root / relative
+            ensure_safe(path, root)
+            if path.is_file() and _empty(relative, path.read_bytes().decode("utf-8", "replace")):
+                path.unlink()
+                removed.append(relative)
+        owned = set(created)
+        if uninstall:
+            owned -= {INSTRUCTIONS[a] for a in agents} | {HOOK_FILES[a] for a in agents}
+        else:
+            owned |= {c.path.relative_to(root).as_posix() for c in applied if c.kind == "CREATE"}
+        if owned != created or (record is None and owned):
+            _write_record(home, root, owned)
+    result.update(status="applied", removed=removed)
+    return result
 
 
 def _project_wording(error: TransactionError) -> TransactionError:
@@ -224,26 +373,47 @@ def _project_wording(error: TransactionError) -> TransactionError:
                             code=error.code)
 
 
-def recover(root: Path) -> str | None:
+def recover(root: Path, home: Path) -> str | None:
     report = TransactionReport()
     try:
-        return transaction.recover(root, ensure_safe, report, scope=PROJECT_SCOPE)
+        return transaction.recover(root, ensure_safe, report, scope=scope_for(home, root))
     except TransactionError as error:
         raise _project_wording(error) from error
 
 
 def init(root: Path) -> Path | None:
+    """Create ``.syncode/harness.json`` atomically; never overwrite."""
     path = root / runtime.CONFIG_RELATIVE
     _prepare_state_dir(root)
     ensure_safe(path, root)
     if path.exists():
         return None
-    with path.open("x", encoding="utf-8", newline="\n") as handle:
-        handle.write(json.dumps(CONFIG_TEMPLATE, indent=2) + "\n")
-    return path
+    _ensure_state_ignore(root)
+    data = (json.dumps(CONFIG_TEMPLATE, indent=2) + "\n").encode("utf-8")
+    return path if _publish_exclusive(path, root, data) else None
 
 
 # ----------------------------------------------------------------------- status
+LEGACY_BACKUP_GLOBS = ("CLAUDE.md.bak.*", "AGENTS.md.bak.*", ".claude/settings.local.json.bak.*",
+                       ".codex/hooks.json.bak.*")
+
+
+def backups(home: Path, root: Path) -> dict:
+    """Backups SYNCODE keeps for this project, and historical in-tree copies.
+
+    In-tree ``*.bak.*`` files written by earlier versions are listed, never moved
+    or deleted: the user decides (they may hold personal settings).
+    """
+    folder = scope_for(home, root).backup_dir
+    private = []
+    if folder.is_dir() and not is_link_or_reparse(folder):
+        private = sorted(p.relative_to(folder).as_posix() for p in folder.rglob("*.bak.*")
+                         if p.is_file() and not p.name.startswith("."))
+    legacy = sorted({p.relative_to(root).as_posix() for pattern in LEGACY_BACKUP_GLOBS
+                     for p in root.glob(pattern) if p.is_file()})
+    return {"directory": str(folder), "private": private, "legacyInTree": legacy}
+
+
 def status(root: Path, home: Path) -> dict:
     report: dict = {"root": str(root), "files": {}, "transaction": "clear"}
     workspace = root / PROJECT_SCOPE.work_dir
@@ -265,10 +435,15 @@ def status(root: Path, home: Path) -> dict:
                          else "markers-invalid")
             else:
                 try:
-                    state = "hooks-installed" if has_our_hooks(_load_json_object(root / relative, text)) else "no-syncode-hooks"
+                    state = ("hooks-installed" if has_our_hooks(_load_json_object(root / relative, text))
+                             else "no-syncode-hooks")
                 except SyncodeError:
                     state = "invalid-json"
             report["files"][relative] = state
+    try:
+        report["backups"] = backups(home, root)
+    except OSError as error:
+        report["backups"] = {"error": str(error)}
     try:
         current, facts, resolution = runtime.current_binding(root)
         report["config"] = "present" if resolution.config.present else "absent"
@@ -301,4 +476,13 @@ def describe_status(report: dict) -> list[str]:
         lines.append(f"commands trust: {report['trust']}")
     if "gate" in report:
         lines.append(f"evidence gate: {report['gate']}")
+    inv = report.get("inventory")
+    if inv and not inv.get("complete", True):
+        lines.append("inventory: incomplete (" + "; ".join(inv.get("problems", [])[:3]) + ")")
+    found = report.get("backups") or {}
+    if found.get("private"):
+        lines.append(f"backups: {len(found['private'])} in {found['directory']}")
+    if found.get("legacyInTree"):
+        lines.append("legacy in-tree backups (review, then delete or ignore them): "
+                     + ", ".join(found["legacyInTree"]))
     return lines

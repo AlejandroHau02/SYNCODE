@@ -26,6 +26,9 @@ from harness_registry import HARNESS_DIR, ROOT, Registry, load_registry
 PROJECT_START = "<!-- syncode:harness:start -->"
 PROJECT_END = "<!-- syncode:harness:end -->"
 HOOK_MARK = "syncode.py"
+# A handler is SYNCODE's only if its command runs `<...>syncode.py hook stop|guard`
+# as SYNCODE renders it; a foreign hook merely mentioning syncode.py is not.
+OURS = re.compile(r'(?:^|[\s"/\\])syncode\.py"?\s+hook\s+(?:stop|guard)(?:\s|$)')
 SAFE_TOKEN = re.compile(r"[A-Za-z0-9_./:@%+=,-]+\Z")
 
 # Facts from official documentation (fetched 2026-12-15) and from local runs; see
@@ -132,14 +135,18 @@ def _command(argv: list[str]) -> str:
 
 
 def claude_hooks(argv: list[str], extra: list[str] = ()) -> dict:
+    """Claude Code handlers. ``onFailure: block`` (documented since Claude Code
+    2.1.295) makes a handler that cannot start, crashes or times out block the
+    action instead of letting it proceed; older clients ignore the field and
+    fail open, which the capability matrix states."""
     return {
         "Stop": [{"hooks": [{"type": "command",
                              "command": _command([*argv, "hook", "stop", *extra]),
-                             "timeout": 600}]}],
+                             "timeout": 600, "onFailure": "block"}]}],
         "PreToolUse": [{"matcher": "Bash|PowerShell|Write|Edit|MultiEdit|NotebookEdit",
                         "hooks": [{"type": "command",
                                    "command": _command([*argv, "hook", "guard", *extra]),
-                                   "timeout": 30}]}],
+                                   "timeout": 30, "onFailure": "block"}]}],
     }
 
 
@@ -151,7 +158,7 @@ def codex_hooks(argv: list[str], extra: list[str] = ()) -> dict:
 
 def _is_ours(hook: dict) -> bool:
     command = hook.get("command") if isinstance(hook, dict) else None
-    return isinstance(command, str) and HOOK_MARK in command and " hook " in command
+    return isinstance(command, str) and OURS.search(command) is not None
 
 
 def strip_hooks(settings: dict) -> dict:

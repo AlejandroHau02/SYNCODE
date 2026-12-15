@@ -226,24 +226,37 @@ def cmd_project(args) -> tuple[str, dict]:
             print(line)
         return "ok", {"project": report}
     if action == "recover":
-        outcome = project_lifecycle.recover(root)
+        outcome = project_lifecycle.recover(root, _home(args))
         print(f"RECOVERED ({outcome})" if outcome else "NO PENDING TRANSACTION")
         return ("recovered" if outcome else "no-pending-transaction"), {"outcome": outcome}
     uninstall = action == "uninstall"
     if action in ("plan", "apply", "uninstall"):
-        # An explicit --home (isolated testing) is propagated to the hook commands.
-        hook_args = ["--home", _home(args).as_posix()] if args.home is not None else []
+        # Hooks gate exactly this project, whatever directory a session starts
+        # in; an explicit --home (isolated testing) is propagated as well.
+        hook_args = ["--project", root.as_posix()]
+        if args.home is not None:
+            hook_args += ["--home", _home(args).as_posix()]
         result = project_lifecycle.run(root, agents, hooks=args.hooks, uninstall=uninstall,
                                        apply=(action == "apply" or (uninstall and args.apply)),
-                                       hook_args=hook_args)
+                                       hook_args=hook_args, home=_home(args),
+                                       expect_plan=args.expect_plan)
         for change in result["changes"]:
             print(f"{'APPLY' if result['applied'] else 'PLAN'} {change['kind']} {change['path']}")
+        for path in result.get("removals", []) if not result["applied"] else []:
+            print(f"PLAN REMOVE {path} (created by SYNCODE, empty afterwards)")
         for path in result.get("removed", []):
-            print(f"REMOVED {path} (empty after removing SYNCODE content)")
-        if not result["changes"]:
+            print(f"REMOVED {path} (created by SYNCODE, empty after removing its content)")
+        for path in result.get("keptEmpty", []):
+            print(f"KEEP {path} (empty, but SYNCODE has no record of creating it)")
+        if not result["changes"] and not result.get("removals"):
             print("NO CHANGES")
         elif not result["applied"]:
-            print("Preview only; nothing changed." + (" Use --apply to uninstall." if uninstall else ""))
+            print(f"Plan fingerprint: {result['fingerprint']}")
+            print("Preview only; nothing changed. Apply exactly this plan with "
+                  f"`--expect-plan {result['fingerprint']}`"
+                  + (" and --apply." if uninstall else "."))
+        else:
+            print(f"Backups of modified files: {result['backupDir']}")
         return result["status"], {"project": result}
     raise SyncodeError(f"Unknown project action: {action}", code="invalid-arguments")
 
@@ -399,6 +412,8 @@ def _parser(json_errors: bool) -> ContractArgumentParser:
     proj.add_argument("--agents", choices=("both", "claude", "codex"), default="both")
     proj.add_argument("--hooks", action="store_true", help="Include agent hooks (Stop gate, guard)")
     proj.add_argument("--apply", action="store_true", help="With uninstall: write the changes")
+    proj.add_argument("--expect-plan", metavar="FINGERPRINT", default=None,
+                      help="Apply only if the plan still has this fingerprint (from plan)")
     hook = sub.add_parser("hook", parents=[common])
     hook.add_argument("event", choices=("stop", "guard"))
     return parser
