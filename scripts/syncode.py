@@ -332,7 +332,7 @@ def _hook_payload() -> dict:
         return {}
     try:
         data = json.loads(raw.decode("utf-8") or "{}")
-    except (UnicodeError, ValueError):
+    except (UnicodeError, ValueError, RecursionError):
         return {}
     return data if isinstance(data, dict) else {}
 
@@ -380,7 +380,7 @@ def hook_stop(args) -> int:
     try:
         current, _, _ = _current_binding(root)
         result = evidence.gate(_home(args), current)
-    except (OSError, ValueError) as error:
+    except Exception as error:  # noqa: BLE001 - the gate fails closed, whatever the cause
         diagnostic(f"SYNCODE gate could not evaluate the project: {error}. Run "
                    f"`{_verify_command(root, args)}` and report the result.")
         return 2
@@ -406,7 +406,7 @@ def hook_session(args) -> int:
         root, found = locate_project(Path(start) if isinstance(start, str) and start else None)
         current, facts, resolution = _current_binding(root)
         gate = evidence.gate(_home(args), current)
-    except (OSError, ValueError) as error:
+    except Exception as error:  # noqa: BLE001 - context is advisory and never blocks
         print(f"SYNCODE: harness context unavailable here ({error}).")
         return 0
     harnesses = ", ".join(a.harness.id for a in resolution.applied)

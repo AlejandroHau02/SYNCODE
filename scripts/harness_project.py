@@ -29,7 +29,9 @@ from harness_adapters import (
     PROJECT_END, PROJECT_START, claude_hooks, codex_hooks, has_our_hooks, merge_hooks,
     project_block, strip_hooks, syncode_argv,
 )
-from harness_checks import STATE_GITIGNORE
+from harness_checks import (
+    LEGACY_STATE_GITIGNORE, STATE_GITIGNORE, committed_blobs, is_git_repository, matches_commit,
+)
 import harness_evidence as evidence
 import harness_runtime as runtime
 from path_safety import is_link_or_reparse
@@ -71,7 +73,8 @@ def store_dir(home: Path, root: Path) -> Path:
 
 
 def scope_for(home: Path, root: Path) -> Scope:
-    return replace(PROJECT_SCOPE, backup_dir=store_dir(home, root) / "backups")
+    # Every folder from the SYNCODE home down to the backups is checked for links.
+    return replace(PROJECT_SCOPE, backup_dir=store_dir(home, root) / "backups", backup_base=home)
 
 
 def _read_record(home: Path, root: Path) -> dict | None:
@@ -81,7 +84,7 @@ def _read_record(home: Path, root: Path) -> dict | None:
         return None
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, UnicodeError, ValueError):
+    except (OSError, UnicodeError, ValueError, RecursionError):
         raise SyncodeError(f"SYNCODE project record is corrupt: {path}",
                            code="integrity-mismatch") from None
     created = data.get("created") if isinstance(data, dict) else None
@@ -125,6 +128,10 @@ def merge_block(existing: str, block: str) -> str:
     return existing[:start] + block.rstrip("\r\n") + existing[end + len(PROJECT_END):]
 
 
+def _drop_break(text: str) -> str:
+    return text[:-2] if text.endswith("\r\n") else text[:-1] if text.endswith("\n") else text
+
+
 def strip_block(existing: str) -> str:
     """Remove the managed block and the separation SYNCODE added; keep the rest."""
     if PROJECT_START not in existing and PROJECT_END not in existing:
@@ -137,8 +144,11 @@ def strip_block(existing: str) -> str:
         after = after[len(nl):]
     elif after.startswith("\n"):
         after = after[1:]
-    if before.endswith(nl + nl):
-        before = before[:-len(nl)]
+    # merge_block separated the block by one line break after the text's own
+    # final break: drop exactly one when two remain (any newline style).
+    shorter = _drop_break(before)
+    if shorter != before and _drop_break(shorter) != shorter:
+        before = shorter
     result = before + after
     return result if result.strip() else ""
 
@@ -146,7 +156,7 @@ def strip_block(existing: str) -> str:
 def _load_json_object(path: Path, text: str) -> dict:
     try:
         data = json.loads(text) if text.strip() else {}
-    except ValueError:
+    except (ValueError, RecursionError):
         raise SyncodeError(f"{path.name} is not valid JSON; SYNCODE will not rewrite it "
                            "(fix or move it, then retry)", code="destination-conflict") from None
     if not isinstance(data, dict):
@@ -189,7 +199,7 @@ def _empty(relative: str, text: str) -> bool:
         return not text.strip()
     try:
         return json.loads(text or "{}") == {}
-    except ValueError:
+    except (ValueError, RecursionError):
         return False
 
 
@@ -294,11 +304,31 @@ def _publish_exclusive(path: Path, base: Path, data: bytes) -> bool:
 
 
 def _ensure_state_ignore(root: Path) -> None:
-    """Under the project lock: ``.syncode/.gitignore`` keeps local state out of Git."""
+    """``.syncode/.gitignore`` keeps local state out of Git (atomic publish).
+
+    An untracked copy written by an earlier version (unanchored patterns) is
+    replaced atomically; a committed one is left for the user to update.
+    """
     ignore = root / ".syncode" / ".gitignore"
     ensure_safe(ignore, root)
     if not ignore.exists():
         _publish_exclusive(ignore, root, STATE_GITIGNORE.encode("ascii"))
+        return
+    if is_link_or_reparse(ignore) or not ignore.is_file() or ignore.stat().st_size > 4096:
+        return
+    raw = ignore.read_bytes()
+    if raw.replace(b"\r\n", b"\n") != LEGACY_STATE_GITIGNORE.encode("ascii"):
+        return
+    heads = committed_blobs(root, [".syncode/.gitignore"]) if is_git_repository(root) else {}
+    if heads and matches_commit(raw, heads.get(".syncode/.gitignore")):
+        return
+    temp = ignore.with_name(f".gitignore.{os.getpid()}.tmp")
+    ensure_safe(temp, root)
+    with open(temp, "xb") as handle:
+        handle.write(STATE_GITIGNORE.encode("ascii"))
+        handle.flush()
+        os.fsync(handle.fileno())
+    os.replace(temp, ignore)
 
 
 def _describe(changes: list[Change], root: Path) -> list[dict]:
@@ -386,9 +416,9 @@ def init(root: Path) -> Path | None:
     path = root / runtime.CONFIG_RELATIVE
     _prepare_state_dir(root)
     ensure_safe(path, root)
+    _ensure_state_ignore(root)  # also updates an untracked copy from an earlier version
     if path.exists():
         return None
-    _ensure_state_ignore(root)
     data = (json.dumps(CONFIG_TEMPLATE, indent=2) + "\n").encode("utf-8")
     return path if _publish_exclusive(path, root, data) else None
 

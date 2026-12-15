@@ -135,7 +135,7 @@ def _load_trust(home: Path) -> dict:
         return {"schemaVersion": 1, "projects": {}}
     try:
         data = json.loads(raw.decode("utf-8"))
-    except (UnicodeError, ValueError):
+    except (UnicodeError, ValueError, RecursionError):
         raise SyncodeError("SYNCODE trust store is corrupt; inspect or remove "
                            f"{home / STATE_DIR / TRUST_FILE}", code="integrity-mismatch") from None
     if (not isinstance(data, dict) or set(data) != {"schemaVersion", "projects"}
@@ -248,7 +248,7 @@ def read_evidence(home: Path, root: Path) -> tuple[dict | None, str | None]:
         return None, None
     try:
         document = json.loads(raw.decode("utf-8"))
-    except (UnicodeError, ValueError):
+    except (UnicodeError, ValueError, RecursionError):
         return None, "evidence is not valid JSON (corrupt or truncated)"
     if (not isinstance(document, dict) or document.get("kind") != "harness-evidence"
             or document.get("schemaVersion") not in (1, EVIDENCE_SCHEMA)

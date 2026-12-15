@@ -58,6 +58,8 @@ class Scope:
     # before. A project scope uses a private per-project folder in the SYNCODE
     # home, so backups never land in the repository's working tree.
     backup_dir: "Path | None" = None
+    # Trusted folder above backup_dir: path safety is checked from here down.
+    backup_base: "Path | None" = None
 
 
 class TransactionError(SyncodeError):
@@ -327,7 +329,8 @@ def _backup_path(record: dict, home: Path, scope: "Scope | None") -> tuple[Path,
     """(backup path, base it must stay inside) for a journal record."""
     if scope is not None and scope.backup_dir is not None:
         parent = PurePosixPath(record["path"]).parent
-        return scope.backup_dir / Path(*parent.parts) / record["backup"], scope.backup_dir
+        return (scope.backup_dir / Path(*parent.parts) / record["backup"],
+                scope.backup_base or scope.backup_dir)
     return (home / Path(record["path"])).with_name(record["backup"]), home
 
 
@@ -338,6 +341,7 @@ def _backups(data: dict, directory: Path, home: Path, ensure_safe,
         if item["snapshot"] is None:
             continue
         backup, base = _backup_path(item, home, scope)
+        external = scope is not None and scope.backup_dir is not None
         ensure_safe(backup, base)
         if backup.exists():
             raise TransactionError(
@@ -356,7 +360,7 @@ def _backups(data: dict, directory: Path, home: Path, ensure_safe,
         # final .bak file; the original snapshot stays separate and available
         # for rollback. An external backup folder gets its prepared copy in
         # that same folder: a hardlink never crosses volumes.
-        if base is home:
+        if not external:
             prepared = directory / f"backup-ready-{index:04d}.bin"
         else:
             backup.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -369,12 +373,12 @@ def _backups(data: dict, directory: Path, home: Path, ensure_safe,
                 out.write(original)
                 out.flush()
                 os.fsync(out.fileno())
-            os.chmod(prepared, item["originalMode"] if base is home else 0o600)
+            os.chmod(prepared, item["originalMode"] if not external else 0o600)
             os.link(prepared, backup)
         finally:
-            if base is not home and prepared.exists():
+            if external and prepared.exists():
                 prepared.unlink()
-        if base is not home and _sha(backup.read_bytes()) != item["oldSha256"]:
+        if external and _sha(backup.read_bytes()) != item["oldSha256"]:
             raise TransactionError(f"Backup verification failed: {backup}",
                                    code="integrity-mismatch")
         print(f"BACKUP {backup}")
@@ -534,7 +538,11 @@ def _rollback(directory: Path, home: Path, ensure_safe,
         backup = None
         if record["backup"]:
             backup, base = _backup_path(record, home, scope)
-            ensure_safe(backup, base)
+            try:
+                ensure_safe(backup, base)
+            except (OSError, ValueError):
+                backup = None  # never touched through a link; restoring proceeds
+        if backup is not None:
             if backup.exists() and _sha(backup.read_bytes()) != old_hash:
                 raise TransactionError(f"Backup file changed; manual recovery required: {backup}")
         actions.append((record, dest, original, action, backup))
@@ -696,9 +704,13 @@ def _apply_transaction_locked(changes, home: Path, verify_change, write_change, 
             })
             created.extend(_new_dirs(change.path, home))
         journal["createdDirs"] = list(dict.fromkeys(created))
-        # Final preflight before recording the durable intent.
+        # Final preflight before recording the durable intent. Backup paths are
+        # checked too: an unsafe backup folder must stop the batch before any write.
         for change in changes:
             verify_change(change, home)
+        for entry in journal["entries"]:
+            if entry["backup"]:
+                ensure_safe(*_backup_path(entry, home, scope))
         journal["state"] = "pending"
         phase = "pending"
         _save_journal(directory, journal)

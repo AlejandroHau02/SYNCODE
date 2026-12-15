@@ -88,6 +88,24 @@ class PrivateBackupTests(LifecycleCase):
         self.assertEqual((self.project / "AGENTS.md").read_bytes(), original)
         self.assertFalse(list(self.store().glob("AGENTS.md.bak.*")))
 
+    def test_linked_backup_folder_is_refused(self):
+        import tempfile
+        write(self.project, "AGENTS.md", "# rules\n")
+        outside = Path(tempfile.mkdtemp(dir=self.base))
+        store = lifecycle.store_dir(self.home, self.project)
+        store.mkdir(parents=True)
+        try:
+            os.symlink(outside, store / "backups", target_is_directory=True)
+        except OSError:
+            import subprocess
+            if os.name != "nt" or subprocess.run(["cmd", "/C", "mklink", "/J", str(store / "backups"),
+                                                  str(outside)], capture_output=True).returncode:
+                self.skipTest("cannot create a link")
+        code, doc = self.proj("apply", "--agents", "codex")
+        self.assertEqual(code, 1, doc)
+        self.assertEqual(list(outside.iterdir()), [])
+        self.assertEqual((self.project / "AGENTS.md").read_text("utf-8"), "# rules\n")
+
     def test_legacy_in_tree_backups_are_listed_never_touched(self):
         legacy = write(self.project, "CLAUDE.md.bak.20260101T000000Z", "old personal notes\n")
         code, doc = self.proj("status")
@@ -117,6 +135,12 @@ class BytePreservationTests(LifecycleCase):
         self.proj("apply", "--agents", "codex")
         self.proj("uninstall", "--agents", "codex", "--apply")
         self.assertEqual((self.project / "AGENTS.md").read_text(encoding="utf-8"), "# rules\n")
+
+    def test_mixed_newlines_round_trip(self):
+        (self.project / "AGENTS.md").write_bytes(b"a\r\nb\n")
+        self.proj("apply", "--agents", "codex")
+        self.proj("uninstall", "--agents", "codex", "--apply")
+        self.assertEqual((self.project / "AGENTS.md").read_bytes(), b"a\r\nb\n")
 
     def test_crlf_hook_file_keeps_its_newlines(self):
         settings = json.dumps({"permissions": {"allow": []}}, indent=2).replace("\n", "\r\n") + "\r\n"

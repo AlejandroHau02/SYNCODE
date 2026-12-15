@@ -253,7 +253,7 @@ def load_harness(directory: Path, builtins: frozenset[str] | None = None) -> Har
     raw = _read_file(directory, "harness.json")
     try:
         data = json.loads(_normalized_bytes(raw).decode("utf-8"))
-    except (UnicodeError, ValueError):
+    except (UnicodeError, ValueError, RecursionError):
         raise RegistryError(f"Invalid JSON manifest: {directory / 'harness.json'}") from None
     if not isinstance(data, dict) or set(data) != MANIFEST_KEYS:
         raise RegistryError(f"Invalid manifest fields: {directory / 'harness.json'}")
@@ -370,7 +370,7 @@ def verify_lock(root: Path = HARNESS_DIR) -> str:
         raise RegistryError(f"Missing registry lock: {lock_path}", code="registry-integrity")
     try:
         recorded = json.loads(_normalized_bytes(lock_path.read_bytes()))
-    except (UnicodeError, ValueError):
+    except (UnicodeError, ValueError, RecursionError):
         raise RegistryError("Registry lock is not valid JSON", code="registry-integrity") from None
     actual = compute_lock(root)
     if recorded != actual:

@@ -207,6 +207,25 @@ class StopHookTests(EvidenceCase):
         self.assertEqual(code, 2)
         self.assertIn("misconfigured", messages[0])
 
+    def test_deeply_nested_json_blocks_instead_of_crashing_open(self):
+        # Review finding: json.loads raises RecursionError (not ValueError); the
+        # hook used to crash with exit 1, which agents treat as "proceed".
+        nested = "[" * 100000
+        for relative in (".syncode/evidence/latest.json", ".syncode/harness.json"):
+            with self.subTest(relative=relative):
+                target = self.project / relative
+                saved = target.read_bytes() if target.exists() else None
+                write(self.project, relative, nested)
+                try:
+                    self.assertEqual(self.hook({}), 2)
+                finally:
+                    target.unlink()
+                    if saved is not None:
+                        target.write_bytes(saved)
+        code, _ = self.cli("hook", "stop", "--project", str(self.project), "--home",
+                           str(self.home), stdin=nested)
+        self.assertEqual(code, 2)
+
     def test_installed_project_scope_wins_over_the_session_directory(self):
         # A session in a subdirectory (or any payload cwd) gates the installed project.
         (self.project / "sub").mkdir()

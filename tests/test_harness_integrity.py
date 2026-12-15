@@ -62,6 +62,67 @@ class RuleProvenanceTests(HarnessCase):
         current, _, _ = runtime.current_binding(self.project)
         self.assertEqual(evidence.gate(self.home, current)["verdict"], "stale")
 
+    def test_skip_worktree_rule_staged_but_missing_on_disk_is_untrusted(self):
+        # Review finding: Git reads a skip-worktree rule file from the index.
+        write(self.project, ".gitignore", "build/\n")
+        commit_all(self.project, "rules")
+        write(self.project, ".gitignore", "build/\n*.pem\n")
+        git(self.project, "add", ".gitignore")
+        git(self.project, "update-index", "--skip-worktree", ".gitignore")
+        (self.project / ".gitignore").unlink()
+        write(self.project, "key.pem", f"key = {FAKE_KEY}\n")
+        self.assert_untrusted(self.inv(), ".gitignore (missing from disk")
+
+    def test_committed_rule_deleted_from_disk_is_not_a_problem(self):
+        write(self.project, ".gitignore", "build/\n")
+        commit_all(self.project, "rules")
+        (self.project / ".gitignore").unlink()
+        self.assertTrue(self.inv().complete, self.inv().problems)
+
+    @unittest.skipUnless(os.path.normcase("A") == "a", "case-insensitive file system")
+    def test_case_variant_rule_file_is_untrusted(self):
+        write(self.project, "d/.GITIGNORE", "secret.txt\n")
+        write(self.project, "d/secret.txt", f"key = {FAKE_KEY}\n")
+        self.assert_untrusted(self.inv(), "d/.GITIGNORE")
+
+    def test_syncode_state_rules_only_cover_runtime_paths(self):
+        write(self.project, ".syncode/.gitignore", harness_checks.STATE_GITIGNORE)
+        write(self.project, ".syncode/notes/evidence/aws.txt", "x\n")
+        write(self.project, ".syncode/project.lock.pem", "x\n")
+        write(self.project, ".syncode/evidence/latest.json", "{}\n")
+        inv = self.inv()
+        self.assertTrue(inv.complete, inv.problems)
+        self.assertIn(".syncode/notes/evidence/aws.txt", inv.files)
+        self.assertIn(".syncode/project.lock.pem", inv.files)
+        self.assertNotIn(".syncode/evidence/latest.json", inv.files)
+
+    def test_legacy_untracked_state_rules_are_flagged_and_migrated_by_init(self):
+        write(self.project, ".syncode/.gitignore", harness_checks.LEGACY_STATE_GITIGNORE)
+        self.assert_untrusted(self.inv(), "earlier SYNCODE")
+        import harness_project
+        harness_project.init(self.project)
+        self.assertEqual((self.project / ".syncode/.gitignore").read_text("utf-8"),
+                         harness_checks.STATE_GITIGNORE)
+        self.assertTrue(self.inv().complete, self.inv().problems)
+
+    def test_committed_runtime_state_is_a_visible_problem(self):
+        write(self.project, ".syncode/evidence/notes.txt", f"key = {FAKE_KEY}\n")
+        git(self.project, "add", "-f", ".syncode/evidence/notes.txt")
+        commit_all(self.project, "forced")
+        self.assert_untrusted(self.inv(), "runtime state is committed")
+
+    def test_submodule_is_counted_not_dropped_silently(self):
+        inner = self.base / "inner"
+        inner.mkdir()
+        self.git_init(inner)
+        write(inner, "b.txt", "b\n")
+        commit_all(inner, "inner")
+        git(self.project, "-c", "protocol.file.allow=always", "submodule", "add", "-q",
+            str(inner), "sub")
+        inv = self.inv()
+        self.assertIn(("submodule", 1), inv.excluded)
+        self.assertFalse([f for f in inv.files if f.startswith("sub/")])
+
     def test_modified_committed_rule_is_untrusted(self):
         write(self.project, ".gitignore", "build/\n")
         commit_all(self.project)

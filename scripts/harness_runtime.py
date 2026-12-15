@@ -152,7 +152,7 @@ def load_project_config(root: Path) -> ProjectConfig:
         raise HarnessError(f"{CONFIG_RELATIVE} exceeds {MAX_CONFIG_BYTES} bytes")
     try:
         data = json.loads(raw.decode("utf-8"))
-    except (UnicodeError, ValueError):
+    except (UnicodeError, ValueError, RecursionError):
         raise HarnessError(f"{CONFIG_RELATIVE} is not valid UTF-8 JSON") from None
     if not isinstance(data, dict) or not set(data) <= CONFIG_KEYS or "schemaVersion" not in data:
         raise HarnessError(f"Invalid fields in {CONFIG_RELATIVE} "

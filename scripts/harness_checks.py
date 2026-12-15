@@ -33,6 +33,7 @@ MAX_OUTPUT_CHARS = 4000
 MAX_TEXT_CACHE_BYTES = 64 * 1024 * 1024
 GIT_TIMEOUT = 30
 # Never part of the project state or of scans: SYNCODE's own runtime output.
+# Entries ending in "/" are folders; the others are exact paths.
 EXCLUDED_PREFIXES = (".syncode/evidence/", ".syncode/transaction/", ".syncode/project.lock")
 WALK_PRUNE = frozenset({".git", "node_modules", ".venv", "venv", "__pycache__", "target",
                         "dist", "build", ".tox", ".mypy_cache", ".pytest_cache"})
@@ -67,7 +68,11 @@ BINARY_PROBE = 8192
 # Rule files SYNCODE writes itself, at fixed paths, with fixed content: they only
 # ignore SYNCODE's runtime state (never inventoried anyway). Trusted only when
 # their bytes are exactly these (CRLF tolerated).
-STATE_GITIGNORE = "# SYNCODE local state (never committed)\nproject.lock\ntransaction/\nevidence/\n"
+# Anchored: only SYNCODE's runtime paths, never a same-named folder deeper down.
+STATE_GITIGNORE = "# SYNCODE local state (never committed)\n/project.lock\n/transaction/\n/evidence/\n"
+# Written by earlier versions (unanchored: it also ignored e.g. .syncode/x/evidence/).
+# Trusted only when committed; `project init|apply` replace an untracked copy.
+LEGACY_STATE_GITIGNORE = "# SYNCODE local state (never committed)\nproject.lock\ntransaction/\nevidence/\n"
 EVIDENCE_GITIGNORE = "# SYNCODE evidence is local and never committed\n*\n"
 SYNCODE_RULES = {".syncode/.gitignore": STATE_GITIGNORE.encode("ascii")}
 
@@ -111,7 +116,14 @@ class Inventory:
 
 
 def _excluded(relative: str) -> bool:
-    return any(relative == p.rstrip("/") or relative.startswith(p) for p in EXCLUDED_PREFIXES)
+    return any(relative.startswith(p) or relative == p.rstrip("/") if p.endswith("/")
+               else relative == p for p in EXCLUDED_PREFIXES)
+
+
+def _is_rule_name(relative: str) -> bool:
+    # Case-insensitive file systems (Windows, default macOS) let Git open
+    # ".GITIGNORE" when it asks for ".gitignore": every spelling is a candidate.
+    return relative.rsplit("/", 1)[-1].lower() == RULE_FILE
 
 
 def _git_env() -> dict:
@@ -305,22 +317,33 @@ def _exclusion_rules(root: Path, listed: list[str]) -> tuple[tuple, list[str]]:
     ``--directory`` names exactly those Git read (ignored directories are
     collapsed and never entered, so rules inside them are never consulted).
     """
-    candidates = {n for n in listed if n.rsplit("/", 1)[-1] == RULE_FILE}
+    candidates = {n for n in listed if _is_rule_name(n)}
+    specs = [":(icase)" + RULE_FILE, ":(icase,glob)**/" + RULE_FILE]
     ignored = _git_names(root, ["ls-files", "-z", "--others", "--ignored", "--directory",
-                                "--exclude-per-directory=" + RULE_FILE, "--",
-                                RULE_FILE, ":(glob)**/" + RULE_FILE], MAX_LISTED)
-    if ignored is None or ignored[1]:
+                                "--exclude-per-directory=" + RULE_FILE, "--", *specs], MAX_LISTED)
+    # The index too: a skip-worktree rule file absent from disk is read by Git
+    # from the index, so its staged version must also be the committed one.
+    staged = _git_names(root, ["ls-files", "-z", "--stage", "--", *specs], MAX_LISTED)
+    if ignored is None or ignored[1] or staged is None or staged[1]:
         return (), ["could not enumerate the .gitignore files Git consulted"]
-    candidates |= {n for n in ignored[0]
-                   if not n.endswith("/") and n.rsplit("/", 1)[-1] == RULE_FILE}
+    candidates |= {n for n in ignored[0] if not n.endswith("/") and _is_rule_name(n)}
+    index: dict[str, str | None] = {}
+    for entry in staged[0]:
+        meta, _, relative = entry.partition("\t")
+        fields = meta.split()
+        oid = fields[1] if len(fields) == 3 and fields[2] == "0" else None  # conflicts: None
+        index[relative] = oid if relative not in index else None
     untrusted: list[str] = []
     contents: dict[str, bytes] = {}
+    absent: dict[str, str | None] = {}
     # A rule file inside SYNCODE's excluded runtime state (the evidence folder)
     # can only affect paths that are never inventoried: it is not a rule source.
-    for relative in sorted(c for c in candidates if not _excluded(c)):
+    for relative in sorted(c for c in candidates | set(index) if not _excluded(c)):
         path = root / relative
         if not path.exists() and not is_link_or_reparse(path):
-            continue  # a deleted rule file is not consulted (more files, never fewer)
+            if relative in index:
+                absent[relative] = index[relative]  # Git may read the staged blob
+            continue  # an untracked deleted rule file is not consulted
         try:
             if is_link_or_reparse(path) or not path.is_file() or not _inside(path, root):
                 raise OSError("not a regular file inside the project")
@@ -331,14 +354,20 @@ def _exclusion_rules(root: Path, listed: list[str]) -> tuple[tuple, list[str]]:
             untrusted.append(f"{relative} (unreadable, linked or too large)")
         else:
             contents[relative] = raw
-    heads = committed_blobs(root, contents) if contents else {}
+    heads = committed_blobs(root, [*contents, *absent]) if contents or absent else {}
     if heads is None:
         return (), ["could not compare .gitignore files with HEAD"]
+    for relative, oid in absent.items():
+        if oid is None or oid != heads.get(relative):
+            untrusted.append(f"{relative} (missing from disk; the staged version differs from HEAD)")
     rules = []
     for relative, raw in contents.items():
         if (matches_commit(raw, heads.get(relative))
                 or raw.replace(b"\r\n", b"\n") == SYNCODE_RULES.get(relative)):
             rules.append((relative, hashlib.sha256(raw).hexdigest()))
+        elif raw.replace(b"\r\n", b"\n") == LEGACY_STATE_GITIGNORE.encode("ascii"):
+            untrusted.append(f"{relative} (written by an earlier SYNCODE: run "
+                             "`syncode project init` to update it)")
         else:
             untrusted.append(relative)
     problems = []
@@ -371,6 +400,8 @@ def _classify(root: Path, names) -> tuple[list[str], list[str], dict]:
                 files.append(relative)
             else:
                 skip("outside-root")
+        elif path.is_dir():
+            skip("submodule")  # a gitlink: a separate repository, counted like nested ones
         # Absent (deleted tracked) paths are simply not part of the state.
     return files, links, excluded
 
@@ -392,6 +423,15 @@ def _git_inventory(root: Path) -> Inventory | None:
     unique = sorted(set(names))
     files, links, excluded = _classify(root, unique)
     rules, problems = _exclusion_rules(root, unique)
+    # Runtime state is excluded because SYNCODE rewrites it; committed, it would
+    # be project content hidden from the scans.
+    tracked = _git_names(root, ["ls-files", "-z", "--cached", "--", ".syncode/evidence",
+                                ".syncode/transaction", ".syncode/project.lock"], MAX_LISTED)
+    if tracked is None:
+        problems.append("could not check whether SYNCODE runtime state is committed")
+    elif [n for n in tracked[0] if _excluded(n)]:
+        problems.append("SYNCODE runtime state is committed (.syncode/evidence, .syncode/"
+                        "transaction or .syncode/project.lock): remove it from Git")
     files, links = _limit(files, links, problems, truncated)
     return Inventory(root, tuple(files), "git", not problems, "; ".join(problems), git=True,
                      links=tuple(links), rules=rules, problems=tuple(problems),
@@ -867,7 +907,7 @@ def _package_json(ctx: Context):
         return None, "package.json unreadable, binary or too large"
     try:
         data = json.loads(text)
-    except ValueError as error:
+    except (ValueError, RecursionError) as error:
         return None, f"package.json is not valid JSON: {error}"
     if not isinstance(data, dict):
         return None, "package.json is not a JSON object"
