@@ -57,4 +57,4 @@ Ninguna bloqueante. Para el propietario: licencia; si se versiona `.codex/hooks.
 
 ## Próxima acción
 
-Decisión del propietario sobre el PR #22: revisión humana y fusión (no la realiza el agente). Pendientes: verificar el hook `Stop` de Codex con un agente real y mover los respaldos de proyecto fuera del árbol de trabajo.
+La auditoría independiente de hardening sobre `e53cacfa` concluyó **GO condicionado** para la arquitectura y **NO-GO** para fusionar el PR #22. Los resultados y sus límites están en [HARNESS_HARDENING_AUDIT.md](HARNESS_HARDENING_AUDIT.md). El [mandato de remediación](HARNESS_HARDENING_PLAN.md) fija las condiciones para reconsiderar la fusión.
