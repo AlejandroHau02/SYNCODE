@@ -66,8 +66,4 @@ Ninguna bloqueante. Para el propietario: licencia; si se versiona `.codex/hooks.
 
 ## Próxima acción
 
-La revalidación de Codex sobre `2e707b1` dio **NO-GO** por RV-01. El [cierre de integridad de evidencias](HARNESS_HARDENING_RESULT.md#cierre-de-integridad-de-evidencias-revalidación-rv-01rv-05) corrige RV-01..RV-05 y los hallazgos de la revisión transversal. Pendiente:
-
-- Una revalidación independiente del cierre.
-- La E2E nativa de los hooks con perfiles autenticados por su propietario.
-- La decisión de fusión, que corresponde al propietario.
+El [release gate independiente](HARNESS_RELEASE_GATE.md) sobre `0a429b515ee98bd496df9bde19cf0cb5139dcb49` dio **GO** para la integridad del núcleo y **GO condicionado** para fusionar. Los cinco P1 anteriores pasan. Queda RG-01, una corrección puntual de propiedad en la ruta de fallo del ciclo de vida. La E2E nativa de hooks y la decisión de fusión corresponden al propietario.
