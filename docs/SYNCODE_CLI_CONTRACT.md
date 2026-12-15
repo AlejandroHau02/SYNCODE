@@ -184,7 +184,7 @@ Mismo sobre (`schemaVersion: 1`, `product`, `status`, `error`) y las mismas regl
 
 Códigos de salida: `0` correcto o aceptado; `3` verificación o gate no aceptados; `1` error. `project plan|apply|uninstall` aceptan `--expect-plan <huella>`: con una huella distinta del plan actual responden `stale-plan` sin escribir; bajo el bloqueo del proyecto el plan se reconstruye y se compara de nuevo (`stale-plan`), y una operación concurrente es `lock-busy`. `syncode.py hook stop|guard|session` no usa este contrato: implementa el protocolo de hooks de los agentes (JSON por stdin; `2` bloquea, con el motivo en stderr). `hook session` nunca bloquea: imprime contexto en stdout y sale con `0`. Un hook `stop` sin directorio de proyecto utilizable sale con `2` y un diagnóstico de configuración.
 
-La evidencia (`.syncode/evidence/latest.json`, `schemaVersion: 2`) es un documento firmado (`mac: hmac-sha256:…`) con `binding` (versión de SYNCODE, proyecto, huella de configuración, lock del registro, harnesses, descriptor del inventario y `content` con `algorithm`, `digest`, `complete`, `consistent`), `informative.gitHead`, `checks[]`, `acceptance` (con `view` cuando la vista cambió durante la verificación) y `trust`. La evidencia de esquema 1 se lee, pero el gate la considera `stale`. Es local: no debe versionarse ni transmitirse.
+La evidencia (`.syncode/evidence/latest.json`, `schemaVersion: 3`) es un documento firmado (`mac: hmac-sha256:…`) con `binding` (versión de SYNCODE, proyecto, huella de configuración, lock del registro, harnesses, descriptor del inventario con `head`, `runtime.python`, `commandsDigest` y `content` con `algorithm`, `digest`, `complete`, `consistent`), `checks[]`, `acceptance` (con `view` cuando la vista cambió durante la verificación) y `trust`. La evidencia de esquemas 1 y 2 se lee, pero el gate la considera `stale`. El gate compara todos los campos del binding. Es local: no debe versionarse ni transmitirse.
 
 ## Recuperación desde Desktop (Fase 3)
 
@@ -202,6 +202,7 @@ Respuesta: `schemaVersion: 1`, `product`, `status` (`planned`, `unchanged`, `rem
 
 Se mantiene `schemaVersion: 1` porque los cambios son aditivos para los consumidores existentes:
 
+- Cierre de integridad de evidencias: evidencia de esquema 3 (`HEAD`, intérprete y comandos resueltos ligados; `informative.gitHead` retirado). `project recover` puede devolver `ownership-completed` u `ownership-rolled-back` en `outcome`; `project apply` tras un fallo posterior al commit responde `recovery-required`. `project` responde `stale-plan` si otra operación cambió la propiedad registrada mientras se planificaba, y una vista previa (`plan`) con una operación pendiente responde `transaction-pending` sin modificar nada.
 - Endurecimiento de harnesses (SYNCODE-01-HARDENING): comando nuevo `inspect`, evento de hook `session`, opción `--expect-plan` en `project`, campos nuevos en `project` y evidencia de esquema 2 (archivo local, no parte del sobre JSON). Cambios de comportamiento: un hook `stop` mal configurado bloquea (`2`) en lugar de permitir; las aprobaciones de comandos anteriores deben repetirse (algoritmo 2); `trust` con un almacén ilegible responde `integrity-mismatch`.
 
 - Fase 3: comando nuevo `catalog.py --format json`, de solo lectura. Sin cambios en `sync.py` ni en Doctor.

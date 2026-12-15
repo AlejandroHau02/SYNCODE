@@ -34,6 +34,8 @@ Transformar SYNCODE en una infraestructura local-first de Harness Engineering (S
 | H-D Global Harness y contratos (HD-06, HD-09, HD-10, HD-11) | Completado (E2E nativa de agentes pendiente) | `4fce50d`, `2b9a32d` | `tests/test_harness_global.py`; matriz de 7 fixtures |
 | Revisión independiente de la remediación | Completado | `4b1879b` | 8 hallazgos reproducidos y corregidos con regresión |
 | Resultado de la remediación | Completado | ver PR | [HARNESS_HARDENING_RESULT.md](HARNESS_HARDENING_RESULT.md) |
+| Revalidación independiente (Codex) | Recibida: NO-GO por RV-01 | `0257750` | [HARNESS_HARDENING_REVALIDATION.md](HARNESS_HARDENING_REVALIDATION.md) |
+| Cierre de integridad de evidencias (RV-01..RV-05) | Completado | `0dbc413` y siguientes | Reproducciones antes/después; `tests/test_harness_binding.py`, `OwnershipRecoveryTests`, `DrainCancellationTests`; revisión transversal independiente |
 
 ## Métricas medidas (Windows 11, Python 3.12, 2026-12-15)
 
@@ -64,4 +66,8 @@ Ninguna bloqueante. Para el propietario: licencia; si se versiona `.codex/hooks.
 
 ## Próxima acción
 
-La [remediación de la auditoría](HARNESS_HARDENING_RESULT.md) fue revalidada de forma independiente sobre `2e707b1e5c17619827d171e713f513fb14f33f69`. El PR #22 está abierto y fuera de borrador. La recomendación de fusión es **NO-GO** por RV-01, la procedencia de las supresiones del check bloqueado fuera del vínculo de evidencia. La [revalidación](HARNESS_HARDENING_REVALIDATION.md) registra las comprobaciones, la CI del SHA y el procedimiento nativo pendiente para perfiles autenticados por su propietario.
+La revalidación de Codex sobre `2e707b1` dio **NO-GO** por RV-01. El [cierre de integridad de evidencias](HARNESS_HARDENING_RESULT.md#cierre-de-integridad-de-evidencias-revalidación-rv-01rv-05) corrige RV-01..RV-05 y los hallazgos de la revisión transversal. Pendiente:
+
+- Una revalidación independiente del cierre.
+- La E2E nativa de los hooks con perfiles autenticados por su propietario.
+- La decisión de fusión, que corresponde al propietario.

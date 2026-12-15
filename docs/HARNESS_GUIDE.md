@@ -21,7 +21,7 @@ syncode.py (CLI) · sync.py/doctor.py (instalación global) · Desktop (catálog
 | Capa | `global` (siempre) → `domain` (cuando el proyecto coincide con `appliesWhen` o lo activa) → `project` (`.syncode/harness.json`). |
 | Validador integrado | Función de SYNCODE determinista, de solo lectura, sin subprocesos ni ejecución de código del proyecto. |
 | Comando de proyecto | Validador declarado por el proyecto (pruebas, linters). Solo se ejecuta con la aprobación del usuario. |
-| Evidencia | Resultado de `verify`, firmado con HMAC y vinculado a la configuración, los harnesses, la política de inventario con sus reglas de exclusión y la huella del contenido de **la misma vista** que leyeron los validadores. `HEAD` es informativo. |
+| Evidencia | Resultado de `verify`, firmado con HMAC y vinculado a **todas** las condiciones de sus resultados: configuración, harnesses, política de inventario y reglas de exclusión, commit `HEAD`, versión de Python, comandos con sus ejecutables resueltos y la huella del contenido de **la misma vista** que leyeron los validadores. Cada commit exige volver a verificar. |
 | Aceptación | `accepted` (todos los obligatorios en `passed`) · `rejected` (algún obligatorio en `failed`) · `incomplete` (algún obligatorio en `error`, `blocked`, `unsupported` o `skipped`, nada verificado, inventario incompleto o archivos cambiados durante la verificación). Si un obligatorio no aplica a tu proyecto (p. ej. `node` activado sin `package.json`), desactívalo o rebájalo explícitamente. |
 | Gate | `accepted`, `rejected`, `incomplete`, `stale` (algo cambió después de verificar), `no-evidence` o `invalid` (evidencia corrupta, alterada, de otro proyecto o de otra máquina). |
 
@@ -102,6 +102,7 @@ Reglas:
 - La aprobación cubre el orden de los comandos, su id, tipo, argv, timeout, severidad y el ejecutable resuelto (`trust` lo muestra como `runs:`): cambiar cualquiera, también el PATH que lo resuelve, exige aprobar de nuevo. No cubre el contenido de ese ejecutable, de los scripts del proyecto ni de sus dependencias, y el comando hereda tu entorno. Revocar gobierna ejecuciones futuras; la evidencia ya registrada no cambia.
 - Salida: durante la ejecución solo se retiene una cola acotada (64 KiB por flujo, sin archivos temporales); se guardan los últimos 4000 caracteres, con los secretos reconocibles enmascarados **antes** de recortar.
 - Procesos: el árbol de procesos queda contenido desde el arranque (Job Object en Windows; grupo de procesos en POSIX). Al agotar el timeout se detiene todo el árbol; los procesos que sigan vivos después de que el comando termine se detienen y se informan. Si SYNCODE no puede contener el árbol antes de ejecutar, o no puede confirmar que se detuvo, el resultado es `error`.
+- `verify` resuelve los comandos una sola vez: esa resolución se compara con la aprobación, queda en la evidencia y es la que se ejecuta. Un cambio del PATH durante la verificación la vuelve `incomplete`; después, el gate devuelve `stale`.
 - Un comando que modifica archivos del proyecto, aunque los restaure después, vuelve la verificación `incomplete`. Ignora los archivos generados en un `.gitignore` versionado.
 - Un secreto de ejemplo intencionado puede marcarse en su línea con `syncode: allow-secret`. La marca solo cuenta en un archivo idéntico al de `HEAD` (no puede añadirla sin commit quien introduce el secreto) y nunca en un proyecto sin Git; la evidencia informa las ubicaciones suprimidas.
 
@@ -122,6 +123,7 @@ syncode project recover --project .           # tras una interrupción
 - Idempotente; detecta conflictos (JSON inválido, marcadores repetidos, enlaces simbólicos, cambios concurrentes con `lock-busy`) sin escribir nada; operaciones interrumpidas recuperables (`transaction-pending` hasta `project recover`).
 - Respaldos de los archivos modificados: en `~/.syncode/projects/<clave>/backups/`, fuera del árbol de trabajo (no aparecen en `git status` ni en el inventario). El journal y las preimágenes de una operación en curso viven en `.syncode/transaction` solo mientras dura (ignorado por Git y excluido del inventario) para poder recuperar desde el propio proyecto.
 - `uninstall` elimina un archivo solo si SYNCODE lo creó (registro en `~/.syncode/projects/<clave>/project.json`) y no queda nada más en él; un archivo vacío preexistente se conserva y se informa (`KEEP`). Un hook ajeno se conserva aunque mencione `syncode.py`.
+- Propiedad recuperable: la intención se registra antes de tocar el proyecto y se completa bajo el mismo bloqueo; si una operación se interrumpe después del commit, `project status` muestra `pending-recovery` y `project recover` la completa o la descarta según los bytes de los archivos.
 - Respaldos `*.bak.*` en el árbol creados por versiones anteriores: `project status` los lista; nunca se mueven ni se borran. Revísalos y decide (pueden contener ajustes personales).
 
 ### Diagnóstico

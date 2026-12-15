@@ -1,5 +1,7 @@
 # SYNCODE-01-HARDENING · Resultado de la remediación
 
+> **Estado actual:** ver la sección [Cierre de integridad de evidencias](#cierre-de-integridad-de-evidencias-revalidación-rv-01rv-05), que corrige los hallazgos de la [revalidación independiente](HARNESS_HARDENING_REVALIDATION.md) sobre `2e707b1` y sustituye el veredicto anterior.
+
 Remediación de los hallazgos de la [auditoría independiente](HARNESS_HARDENING_AUDIT.md) según el [plan](HARNESS_HARDENING_PLAN.md). Rama `feat/syncode-harness-foundation`, PR #22 (borrador, sin fusionar).
 
 | | SHA |
@@ -107,7 +109,7 @@ No se instaló ningún hook en perfiles reales ni se modificó configuración gl
 
 ## Decisiones de arquitectura
 
-- `HEAD` es informativo; la evidencia está ligada al contenido y a las reglas versionadas, y se permite reutilizarla si el contenido no cambia.
+- ~~`HEAD` es informativo~~ — **sustituida** en el cierre de integridad: `HEAD` queda ligado (ver abajo, RV-01).
 - Contrato de comandos: observan el árbol vivo; SYNCODE compara la vista antes y después. Un adversario del mismo usuario que restaure bytes **y** fechas entre lecturas queda fuera del modelo de amenaza (SYNCODE no es un sandbox).
 - Journal y preimágenes siguen transitoriamente en `.syncode/transaction`: la recuperación debe poder hacerse desde el proyecto aunque el home cambie. Los respaldos finales y la propiedad viven en el home.
 - La aprobación no cubre el contenido de ejecutables, scripts, dependencias ni el entorno heredado.
@@ -152,3 +154,72 @@ No se instaló ningún hook en perfiles reales ni se modificó configuración gl
 | Coste | `verify --no-commands` sobre SYNCODE: 3,0 s (antes 1,6–1,9 s; la segunda lectura de la vista completa es el precio de HD-02); `inspect` 3,7 s | Local, 3 ejecuciones |
 
 El resultado de CI sobre el SHA final se consulta en el PR #22; esta remediación no declara cumplido nada que CI no haya confirmado.
+
+## Cierre de integridad de evidencias (revalidación RV-01..RV-05)
+
+La [revalidación de Codex](HARNESS_HARDENING_REVALIDATION.md) sobre `2e707b1` emitió **NO-GO** por RV-01. Su documento se preservó en un commit propio (`0257750`). Correcciones: `0dbc413`.
+
+### Causa raíz
+
+El contrato anterior ligaba el contenido, pero no todas las **entradas de decisión** de los validadores. La supresión de secretos y la procedencia de las reglas se decidían contra `HEAD`, que era informativo. Además, la versión del intérprete y el ejecutable resuelto de los comandos influían en los resultados sin estar ligados. El gate comparaba una lista fija de claves, de modo que una entrada nueva podía quedar sin comparar.
+
+### Invariante establecida
+
+Una evidencia solo permanece vigente mientras siguen valiendo todas las condiciones relevantes bajo las que se obtuvo. Si una cambia durante la validación, no hay `accepted`. Si cambia después, el gate devuelve `stale`. La clasificación completa de las entradas (ligadas, comprobadas y fuera del modelo) está en [ADR-0011, Contrato de identidad de la evidencia](ADR-0011.md#contrato-de-identidad-de-la-evidencia).
+
+### Decisiones técnicas
+
+- **Ligar `HEAD` directamente**, en lugar de vincular de forma selectiva los objetos de procedencia. Se evaluaron las dos opciones. Ligar `HEAD` cierra toda la clase con un solo campo y es fácil de verificar; el precio es volver a verificar tras cada commit. Se prioriza la integridad del gate.
+- **Commit fijado:** `HEAD` se resuelve una vez por inventario. Toda consulta de objetos usa ese oid, nunca la referencia simbólica, y la comparación final detecta un `HEAD` que se movió durante la ejecución.
+- **Objetos tal como están almacenados:** `GIT_NO_REPLACE_OBJECTS`, sin `lazy fetch` (`GIT_NO_LAZY_FETCH`). Con Git < 2.44, un clon parcial no consulta objetos y el inventario queda incompleto.
+- **Comparación completa:** el gate y el final de `verify` comparan todos los campos del binding. Evidencia de esquema 3; las de esquemas 1 y 2 son `stale`.
+- **Una sola resolución de comandos:** se aprueba, se liga y se ejecuta la misma resolución.
+- Sin subsistemas nuevos: los cambios están en las funciones existentes de inventario, binding, gate, runner y ciclo de vida.
+
+### Estado por hallazgo
+
+| Id | Severidad | Reproducción sobre `2e707b1` | Corrección | Regresión |
+| --- | --- | --- | --- | --- |
+| RV-01 | P1 | Script independiente. Con una supresión commiteada, `verify` dio `accepted` y el gate `accepted`. Tras `git reset --soft` sin tocar el árbol, el gate siguió **`accepted`** mientras un `verify` nuevo daba `rejected`. Con el código corregido, el gate da `stale` | `HEAD` fijado y ligado; comparación completa; esquema 3 | `SuppressionProvenanceTests` (5): cambio de `HEAD` sin cambiar el árbol, `HEAD` que se mueve durante la validación, consultas al commit fijado, *replace refs* y revalidación legítima. `test_head_is_bound_and_a_new_commit_needs_reverification` |
+| RV-01, entradas relacionadas | P1 (misma clase) | Por inspección | Intérprete y ejecutables resueltos ligados; cualquier campo comparado | `BoundInputsTests` (4): intérprete, ejecutable resuelto, campo nuevo y esquemas 1 y 2 |
+| RV-02 | P2 | Fallo inyectado en el registro de propiedad tras el commit: `AGENTS.md` creado, sin journal, `recover` → `None` y registro ausente. Además, un `AGENTS.md` de 6 bytes en blanco con CRLF quedaba en **0 bytes**. Con el código corregido: `recover` → `ownership-completed`, registro `['AGENTS.md']` y los blancos se conservan byte a byte | Intención durable antes del lote; eliminaciones y registro final bajo el mismo bloqueo tras el commit (`after_commit`); reconciliación por bytes en `recover`; `strip_block` conserva los blancos | `OwnershipRecoveryTests` (4), `BlankPreservationTests` |
+| RV-03 | P2 | Por inspección (la revalidación tampoco lo midió en POSIX) | Drenaje sobre el descriptor sin bloquear (`select` / `PeekNamedPipe`) y cancelable en un intervalo de sondeo. No se cierra el flujo con un lector bloqueado. Alcance POSIX por grupo documentado | `DrainCancellationTests` (2; la de sesión escapada solo corre en POSIX, es decir, en CI Ubuntu) |
+| RV-04 | P2 | Por inspección | `cmd_verify` resuelve una vez. `trust_status`, `binding` y `run_command(executable=…)` usan esa resolución; un ejecutable aprobado que ya no existe da `error`, sin recurrir a otro | `ApprovedResolutionTests` (3) |
+| RV-05 | P2 | Control positivo: sin `GIT_NO_LAZY_FETCH`, la prueba con un clon parcial local (`file://`, `--filter=blob:none`) descarga el blob ausente | Sin `lazy fetch` ni objetos de reemplazo; Git < 2.44 en un clon parcial: no consulta objetos e inventario incompleto | `PartialCloneTests` y control de mutación. El control de *replace refs* también falla sin la protección |
+
+Las pruebas son adversariales y tienen controles: al quitar `GIT_NO_REPLACE_OBJECTS` o `GIT_NO_LAZY_FETCH` del código, las pruebas correspondientes fallan.
+
+### Revisión transversal independiente del cierre
+
+Un revisor de solo lectura buscó otras entradas de la misma clase en todos los validadores, el gate y el ciclo de vida. No encontró ninguna entrada sin ligar o sin comparar que permitiera un `accepted` falso. Encontró lo siguiente:
+
+| Hallazgo | Severidad | Reproducción | Corrección | Regresión |
+| --- | --- | --- | --- | --- |
+| `python.syntax` decodificaba con reemplazo: un `.py` con UTF-8 inválido, que CPython rechaza, daba `passed` (check obligatorio). Además, un `.py` con BOM, que CPython acepta, daba `failed` | P2 | Script: `bad.py` (`\xff`) aceptado y `bom.py` rechazado; tras la corrección, al revés | Se compilan los bytes exactos ligados a la instantánea (`Context.data`) | `ValidatorFidelityTests` (3) |
+| Ejecuciones concurrentes de `project` podían sobrescribir la propiedad registrada por otra | P3 | Prueba: con la condición desactivada, falla | El registro se vuelve a leer bajo el bloqueo; si cambió, `stale-plan` sin escribir nada | `ConcurrentOwnershipTests` (2) |
+| `project plan` completaba una operación pendiente, es decir, una vista previa modificaba archivos | P3 | Por traza | Una vista previa con operación pendiente responde `transaction-pending`; solo `apply` o `recover` reconcilian | `test_plan_never_finishes_a_pending_operation` |
+| El bit de ejecución no formaba parte de la huella | P3 | Por traza | En POSIX forma parte del token (algoritmo `sha256-path-content-mode-v3`) | `test_executable_bit_is_bound` (solo POSIX) |
+| Docstring del gate que aún decía «HEAD is informative» | P3 | — | Corregido | — |
+| Un hook `Stop` ejecutado con otro intérprete o PATH que la sesión del agente vería `stale` de forma persistente | P2 (posible; falla cerrado) | Por traza | Sin cambio de código. Es la consecuencia correcta de ligar el intérprete y los ejecutables. El mensaje del hook ya nombra la entrada que difiere y el comando exacto (con el intérprete del hook) que la resuelve | Documentado como riesgo residual |
+
+### Los cinco P1 siguen corregidos
+
+| P1 | Comprobación tras el cierre |
+| --- | --- |
+| HD-01 (reglas sin commit) | Script original: `incomplete`, gate `stale`; `RuleProvenanceTests` |
+| HD-02 (vista validada) | Script original (HD-02 y HD-02b): `incomplete`, gate `stale`; `ViewIdentityTests` |
+| JSON muy anidado | `test_deeply_nested_json_blocks_instead_of_crashing_open` |
+| `.gitignore` *skip-worktree* | `test_skip_worktree_rule_staged_but_missing_on_disk_is_untrusted` |
+| RV-01 | Script de reproducción: gate `stale`; `SuppressionProvenanceTests` |
+
+### Riesgos residuales
+
+| Riesgo | Clase |
+| --- | --- |
+| Hooks endurecidos sin ejecución nativa autenticada (ambos agentes) | Verificación pendiente del propietario ([procedimiento](HARNESS_AGENTS.md#pendiente-y-procedimiento-manual)) |
+| Bytes de ejecutables, dependencias y entorno de los comandos | Fuera del modelo, declarado |
+| Proceso del mismo usuario que lea la clave HMAC o restaure bytes y fechas | Fuera del modelo, declarado |
+| POSIX: un descendiente con sesión propia (`setsid`) no se detiene; si mantiene el pipe, el resultado es `error` | Declarado |
+| Cada commit deja la evidencia `stale` | Consecuencia deliberada |
+| Un hook con otro intérprete o PATH que la sesión ve `stale` hasta verificar con el comando que indica | Consecuencia deliberada; falla cerrado |
+| Un archivo sin salto de línea final conserva el que se añadió | Declarado |
