@@ -1,0 +1,47 @@
+{
+  "schemaVersion": 1,
+  "id": "frontend",
+  "version": "1.0.0",
+  "title": "Frontend",
+  "description": "Web interfaces: accessible markup and the ux-ui skill for interface work.",
+  "layer": "domain",
+  "appliesWhen": {
+    "anyFile": [],
+    "anyExtension": [
+      ".html",
+      ".jsx",
+      ".tsx",
+      ".vue",
+      ".svelte"
+    ]
+  },
+  "requires": {
+    "engineering-core": ">=1.0.0 <2.0.0"
+  },
+  "conflicts": [],
+  "compatibility": {
+    "syncode": ">=0.5.0 <1.0.0",
+    "agents": [
+      "claude",
+      "codex"
+    ]
+  },
+  "instructions": [
+    "instructions.md"
+  ],
+  "agentInstructions": {},
+  "skills": [
+    "ux-ui"
+  ],
+  "checks": [
+    {
+      "id": "frontend.html-lang",
+      "builtin": "html-lang",
+      "severity": "advisory",
+      "locked": false,
+      "description": "Every HTML document declares its language (<html lang>)."
+    }
+  ],
+  "params": {},
+  "tools": []
+}

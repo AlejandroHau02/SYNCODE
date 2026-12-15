@@ -1,0 +1,43 @@
+{
+  "schemaVersion": 1,
+  "id": "documentation",
+  "version": "1.0.0",
+  "title": "Documentation",
+  "description": "README and agent instructions consistent with behavior.",
+  "layer": "global",
+  "appliesWhen": null,
+  "requires": {
+    "engineering-core": ">=1.0.0 <2.0.0"
+  },
+  "conflicts": [],
+  "compatibility": {
+    "syncode": ">=0.5.0 <1.0.0",
+    "agents": [
+      "claude",
+      "codex"
+    ]
+  },
+  "instructions": [
+    "instructions.md"
+  ],
+  "agentInstructions": {},
+  "skills": [],
+  "checks": [
+    {
+      "id": "docs.readme",
+      "builtin": "readme-present",
+      "severity": "advisory",
+      "locked": false,
+      "description": "A README file exists at the project root."
+    },
+    {
+      "id": "docs.agent-instructions",
+      "builtin": "agent-instructions-present",
+      "severity": "advisory",
+      "locked": false,
+      "description": "AGENTS.md or CLAUDE.md exists at the project root."
+    }
+  ],
+  "params": {},
+  "tools": []
+}

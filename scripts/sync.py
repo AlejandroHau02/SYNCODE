@@ -18,6 +18,7 @@ import tempfile
 
 from specialists import files_for_target
 from approved_installer import approved_candidates
+from harness_adapters import global_instructions
 from cli_contract import (
     ArgumentContractError, ContractArgumentParser, SyncodeError, diagnostic, emit_json, envelope,
     error_object, resolve_home, wants_json,
@@ -76,9 +77,12 @@ def ensure_safe(path: Path, home: Path) -> None:
 
 
 def global_block(target: str) -> str:
-    core = (ROOT / "core/ENGINEERING_CORE.md").read_text(encoding="utf-8").strip()
-    adapter = (ROOT / "adapters" / f"{target}.md").read_text(encoding="utf-8").strip()
-    return f"{START}\n{core}\n\n{adapter}\n{END}\n"
+    """Global managed block, rendered from the global harnesses (ADR-0011).
+
+    The registry lock is verified first: a tampered harness never reaches the
+    user's global instructions (``registry-integrity``).
+    """
+    return f"{START}\n{global_instructions(target)}\n{END}\n"
 
 
 def merge_block(existing: str, block: str) -> str:

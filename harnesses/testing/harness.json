@@ -1,0 +1,36 @@
+{
+  "schemaVersion": 1,
+  "id": "testing",
+  "version": "1.0.0",
+  "title": "Testing",
+  "description": "Test evidence: declared test commands that run under explicit user approval.",
+  "layer": "global",
+  "appliesWhen": null,
+  "requires": {
+    "engineering-core": ">=1.0.0 <2.0.0"
+  },
+  "conflicts": [],
+  "compatibility": {
+    "syncode": ">=0.5.0 <1.0.0",
+    "agents": [
+      "claude",
+      "codex"
+    ]
+  },
+  "instructions": [
+    "instructions.md"
+  ],
+  "agentInstructions": {},
+  "skills": [],
+  "checks": [
+    {
+      "id": "testing.declared",
+      "builtin": "test-commands-declared",
+      "severity": "required",
+      "locked": false,
+      "description": "The project declares at least one test command in .syncode/harness.json."
+    }
+  ],
+  "params": {},
+  "tools": []
+}

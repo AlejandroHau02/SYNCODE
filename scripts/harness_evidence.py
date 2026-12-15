@@ -1,0 +1,246 @@
+"""Evidence, gate and command trust for harness verification.
+
+State that a repository must not control lives OUTSIDE the repository, in
+``<home>/.syncode/``:
+
+* ``trust.json``: per-project SHA-256 of the exact command set the user approved;
+* ``evidence.key``: local HMAC-SHA256 key used to sign evidence records.
+
+Evidence is written to ``<project>/.syncode/evidence/latest.json`` (ignored by
+Git through a generated ``.gitignore``). The HMAC detects edited, forged or
+copied evidence by anything that cannot read the key; it is not a defence
+against a process of the same user that reads it (documented in ADR-0011).
+"""
+from __future__ import annotations
+
+from datetime import datetime, timezone
+import hashlib
+import hmac
+import json
+import os
+from pathlib import Path
+import secrets
+import tempfile
+
+from cli_contract import SyncodeError
+from path_safety import is_link_or_reparse
+from sync import ensure_safe
+
+STATE_DIR = ".syncode"
+TRUST_FILE = "trust.json"
+KEY_FILE = "evidence.key"
+EVIDENCE_DIR = ".syncode/evidence"
+EVIDENCE_FILE = "latest.json"
+MAX_STATE_BYTES = 1024 * 1024
+MAX_EVIDENCE_BYTES = 4 * 1024 * 1024
+VERDICTS = ("accepted", "rejected", "incomplete", "stale", "no-evidence", "invalid")
+
+
+def _canonical(value) -> bytes:
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("ascii")
+
+
+def project_key(root: Path) -> str:
+    return os.path.normcase(str(root.resolve()))
+
+
+def _atomic_write(path: Path, base: Path, data: bytes, mode: int = 0o600) -> None:
+    ensure_safe(path, base)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    ensure_safe(path, base)
+    fd, temp = tempfile.mkstemp(dir=path.parent, prefix=path.name + ".", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.chmod(temp, mode)
+        ensure_safe(path, base)
+        os.replace(temp, path)
+    finally:
+        if os.path.exists(temp):
+            os.unlink(temp)
+
+
+def _read_bounded(path: Path, base: Path, limit: int) -> bytes | None:
+    ensure_safe(path, base)
+    if not path.exists():
+        return None
+    raw = path.read_bytes()
+    if len(raw) > limit:
+        raise SyncodeError(f"File exceeds {limit} bytes: {path}", code="integrity-mismatch")
+    return raw
+
+
+# ----------------------------------------------------------------------- trust
+def commands_digest(commands) -> str | None:
+    if not commands:
+        return None
+    canonical = sorted(({"id": c["id"], "run": list(c["run"])} for c in commands),
+                       key=lambda c: c["id"])
+    return hashlib.sha256(_canonical(canonical)).hexdigest()
+
+
+def _load_trust(home: Path) -> dict:
+    raw = _read_bounded(home / STATE_DIR / TRUST_FILE, home, MAX_STATE_BYTES)
+    if raw is None:
+        return {"schemaVersion": 1, "projects": {}}
+    try:
+        data = json.loads(raw.decode("utf-8"))
+    except (UnicodeError, ValueError):
+        raise SyncodeError("SYNCODE trust store is corrupt; inspect or remove "
+                           f"{home / STATE_DIR / TRUST_FILE}", code="integrity-mismatch") from None
+    if (not isinstance(data, dict) or set(data) != {"schemaVersion", "projects"}
+            or data["schemaVersion"] != 1 or not isinstance(data["projects"], dict)):
+        raise SyncodeError("SYNCODE trust store has an unexpected structure",
+                           code="integrity-mismatch")
+    return data
+
+
+def trust_status(home: Path, root: Path, commands) -> dict:
+    digest = commands_digest(commands)
+    if digest is None:
+        return {"state": "none", "commandsDigest": None}
+    entry = _load_trust(home)["projects"].get(project_key(root))
+    if not isinstance(entry, dict):
+        return {"state": "not-approved", "commandsDigest": digest}
+    if entry.get("commandsSha256") != digest:
+        return {"state": "changed", "commandsDigest": digest,
+                "approvedDigest": entry.get("commandsSha256")}
+    return {"state": "approved", "commandsDigest": digest, "approvedAt": entry.get("approvedAt")}
+
+
+def approve(home: Path, root: Path, commands, expected: str) -> dict:
+    """Record approval only for the exact command set the user reviewed."""
+    digest = commands_digest(commands)
+    if digest is None:
+        raise SyncodeError("The project declares no commands to approve", code="invalid-arguments")
+    if expected != digest:
+        raise SyncodeError("The project commands changed since they were shown; review them "
+                           "again (nothing was approved)", code="stale-plan")
+    data = _load_trust(home)
+    data["projects"][project_key(root)] = {
+        "commandsSha256": digest,
+        "approvedAt": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+    }
+    _atomic_write(home / STATE_DIR / TRUST_FILE, home,
+                  (json.dumps(data, indent=2, sort_keys=True) + "\n").encode("utf-8"))
+    return trust_status(home, root, commands)
+
+
+def revoke(home: Path, root: Path) -> bool:
+    data = _load_trust(home)
+    removed = data["projects"].pop(project_key(root), None) is not None
+    if removed:
+        _atomic_write(home / STATE_DIR / TRUST_FILE, home,
+                      (json.dumps(data, indent=2, sort_keys=True) + "\n").encode("utf-8"))
+    return removed
+
+
+# ------------------------------------------------------------------------ keys
+def _key(home: Path, create: bool) -> bytes | None:
+    path = home / STATE_DIR / KEY_FILE
+    raw = _read_bounded(path, home, 1024)
+    if raw is None:
+        if not create:
+            return None
+        ensure_safe(path, home)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        ensure_safe(path, home)
+        try:
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0),
+                         0o600)
+        except FileExistsError:
+            return _key(home, create=False)
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(secrets.token_hex(32).encode("ascii") + b"\n")
+        raw = path.read_bytes()
+    text = raw.decode("ascii", "replace").strip()
+    if len(text) != 64 or any(c not in "0123456789abcdef" for c in text):
+        raise SyncodeError(f"Evidence key is corrupt: {path}", code="integrity-mismatch")
+    return bytes.fromhex(text)
+
+
+def sign(document: dict, key: bytes) -> str:
+    return "hmac-sha256:" + hmac.new(key, _canonical(document), hashlib.sha256).hexdigest()
+
+
+# -------------------------------------------------------------------- evidence
+def write_evidence(home: Path, root: Path, document: dict) -> Path:
+    key = _key(home, create=True)
+    signed = dict(document, mac=sign(document, key))
+    directory = root / EVIDENCE_DIR
+    ignore = directory / ".gitignore"
+    ensure_safe(ignore, root)
+    if not ignore.exists():
+        _atomic_write(ignore, root, b"# SYNCODE evidence is local and never committed\n*\n", 0o644)
+    path = directory / EVIDENCE_FILE
+    _atomic_write(path, root, (json.dumps(signed, indent=2, sort_keys=True) + "\n").encode("utf-8"),
+                  0o644)
+    return path
+
+
+def read_evidence(home: Path, root: Path) -> tuple[dict | None, str | None]:
+    """Return (document, problem). ``problem`` is set for invalid evidence."""
+    path = root / EVIDENCE_DIR / EVIDENCE_FILE
+    for current in (root / STATE_DIR, root / EVIDENCE_DIR, path):
+        if is_link_or_reparse(current):
+            return None, f"link in evidence path: {current}"
+    try:
+        raw = _read_bounded(path, root, MAX_EVIDENCE_BYTES)
+    except (OSError, SyncodeError) as error:
+        return None, f"evidence unreadable: {error}"
+    if raw is None:
+        return None, None
+    try:
+        document = json.loads(raw.decode("utf-8"))
+    except (UnicodeError, ValueError):
+        return None, "evidence is not valid JSON (corrupt or truncated)"
+    if (not isinstance(document, dict) or document.get("kind") != "harness-evidence"
+            or document.get("schemaVersion") != 1 or not isinstance(document.get("mac"), str)
+            or not isinstance(document.get("binding"), dict)
+            or not isinstance(document.get("acceptance"), dict)):
+        return None, "evidence has an unexpected structure"
+    try:
+        key = _key(home, create=False)
+    except (OSError, SyncodeError) as error:
+        return None, f"evidence key unavailable: {error}"
+    if key is None:
+        return None, "no local evidence key: the evidence was not produced on this machine"
+    body = {k: v for k, v in document.items() if k != "mac"}
+    if not hmac.compare_digest(document["mac"], sign(body, key)):
+        return None, "evidence signature mismatch: edited, forged or produced elsewhere"
+    return document, None
+
+
+def gate(home: Path, current_binding: dict) -> dict:
+    """Compare recorded evidence with the current project state."""
+    root = Path(current_binding["projectRoot"])
+    document, problem = read_evidence(home, root)
+    if problem:
+        return {"verdict": "invalid", "reasons": [problem]}
+    if document is None:
+        return {"verdict": "no-evidence",
+                "reasons": ["no recorded verification: run `syncode verify --project .`"]}
+    recorded = document["binding"]
+    reasons = []
+    if recorded.get("project") != current_binding["binding"]["project"]:
+        return {"verdict": "invalid", "reasons": ["evidence belongs to another project directory"]}
+    expected = current_binding["binding"]
+    labels = {"syncodeVersion": "SYNCODE version", "configDigest": "project configuration",
+              "registryLock": "harness registry", "harnesses": "applied harnesses"}
+    for key, label in labels.items():
+        if recorded.get(key) != expected.get(key):
+            reasons.append(f"{label} changed since verification")
+    content = recorded.get("content") or {}
+    if content.get("digest") != expected["content"]["digest"]:
+        reasons.append("project files changed since verification")
+    if not expected["content"].get("complete", False):
+        reasons.append("current project state could not be fully digested")
+    if reasons:
+        return {"verdict": "stale", "reasons": reasons, "recorded": document["acceptance"]}
+    state = document["acceptance"].get("state")
+    if state not in ("accepted", "rejected", "incomplete"):
+        return {"verdict": "invalid", "reasons": ["unknown acceptance state in evidence"]}
+    return {"verdict": state, "reasons": [document["acceptance"].get("reason", "")],
+            "createdAt": document.get("createdAt"), "acceptance": document["acceptance"]}

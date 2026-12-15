@@ -1,0 +1,4 @@
+# SYNCODE local state (never committed)
+project.lock
+transaction/
+evidence/

@@ -40,24 +40,37 @@ MAX_ARCHIVE_BYTES = 64 * 1024 * 1024
 # ``import site``: no site-packages, no user site, no .pth processing.
 PTH_CONTENT = "python312.zip\n.\n..\\syncode\\scripts\n"
 
-# Explicit allow-list: Doctor and its transitive imports plus the resources it
-# reads. Files keep the repository layout so ``Path(__file__).resolve()
-# .parents[1]`` resolves the bundled resources exactly as in a checkout.
-# Entry points Desktop runs (doctor, sync, catalog) and their transitive imports.
+# Explicit allow-list. Files keep the repository layout so ``Path(__file__)
+# .resolve().parents[1]`` resolves the bundled resources exactly as in a checkout.
+# Entry points: those Desktop runs (doctor, sync, catalog) and the harness CLI
+# (syncode) that the global instructions and hooks of a bundle point to, plus
+# their transitive imports.
 CORE_SCRIPTS = ("doctor", "catalog", "cli_contract", "specialists", "sync", "transaction",
                 "approved_installer", "path_safety", "plan_identity", "skill_registry",
-                "skill_scout", "skill_scout_inventory")
+                "skill_scout", "skill_scout_inventory", "syncode", "harness_adapters",
+                "harness_checks", "harness_evidence", "harness_project", "harness_registry",
+                "harness_runtime")
 SKILL_NAMES = ("architecture-review", "ux-ui", "backend-engineering", "code-review",
                "application-security-audit")
 BASELINE_NAMES = ("architecture-review", "backend-engineering", "code-review", "ux-ui")
+
+
+def _harness_files() -> tuple[str, ...]:
+    """Harness files exactly as pinned by the reviewed registry lock."""
+    lock = json.loads((REPO / "harnesses" / "REGISTRY.lock.json").read_text(encoding="utf-8"))
+    return ("harnesses/REGISTRY.lock.json",) + tuple(
+        f"harnesses/{name}/{rel}" for name, entry in sorted(lock["harnesses"].items())
+        for rel in sorted(entry["files"]))
+
+
 CORE_FILES = (
     tuple(f"scripts/{name}.py" for name in CORE_SCRIPTS)
-    + ("core/ENGINEERING_CORE.md", "adapters/claude.md", "adapters/codex.md",
-       "specialists/catalog.json", "registry/approved-skills.json")
+    + ("specialists/catalog.json", "registry/approved-skills.json")
+    + _harness_files()
     + tuple(f"skills/{name}/SKILL.md" for name in SKILL_NAMES)
     + tuple(f"registry/baselines/v0.1/{name}/SKILL.md" for name in BASELINE_NAMES)
 )
-SOURCE_DIRS = ("scripts", "core", "adapters", "skills", "specialists", "registry")
+SOURCE_DIRS = ("scripts", "harnesses", "skills", "specialists", "registry")
 
 
 class StageError(RuntimeError):

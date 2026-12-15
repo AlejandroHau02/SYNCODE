@@ -43,6 +43,15 @@ ERROR_CODES = frozenset({
     "operation-failed",
     "interrupted",
     "internal-error",
+    # Harness Foundation (0.5.0), additive.
+    "harness-invalid",
+    "registry-integrity",
+    "harness-unknown",
+    "harness-conflict",
+    "harness-cycle",
+    "harness-incompatible",
+    "policy-locked",
+    "project-config-invalid",
 })
 
 

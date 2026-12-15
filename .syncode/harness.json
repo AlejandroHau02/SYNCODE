@@ -1,0 +1,23 @@
+{
+  "schemaVersion": 1,
+  "syncode": ">=0.5.0 <1.0.0",
+  "harnesses": {"enable": [], "disable": []},
+  "params": {},
+  "checks": {},
+  "commands": [
+    {
+      "id": "unit-tests",
+      "kind": "test",
+      "run": ["python", "-m", "unittest", "discover", "-s", "tests"],
+      "timeout": 1200,
+      "severity": "required"
+    },
+    {
+      "id": "registry-lock",
+      "kind": "check",
+      "run": ["python", "scripts/syncode.py", "harness", "lock", "--check"],
+      "timeout": 60,
+      "severity": "required"
+    }
+  ]
+}

@@ -1,0 +1,48 @@
+{
+  "schemaVersion": 1,
+  "id": "node",
+  "version": "1.0.0",
+  "title": "Node.js",
+  "description": "Node.js projects: valid package.json and a real test script.",
+  "layer": "domain",
+  "appliesWhen": {
+    "anyFile": [
+      "package.json"
+    ],
+    "anyExtension": []
+  },
+  "requires": {
+    "engineering-core": ">=1.0.0 <2.0.0"
+  },
+  "conflicts": [],
+  "compatibility": {
+    "syncode": ">=0.5.0 <1.0.0",
+    "agents": [
+      "claude",
+      "codex"
+    ]
+  },
+  "instructions": [
+    "instructions.md"
+  ],
+  "agentInstructions": {},
+  "skills": [],
+  "checks": [
+    {
+      "id": "node.package-json",
+      "builtin": "package-json-valid",
+      "severity": "required",
+      "locked": false,
+      "description": "package.json parses as a JSON object."
+    },
+    {
+      "id": "node.test-script",
+      "builtin": "node-test-script",
+      "severity": "advisory",
+      "locked": false,
+      "description": "package.json defines a test script other than the npm placeholder."
+    }
+  ],
+  "params": {},
+  "tools": []
+}

@@ -1,0 +1,55 @@
+{
+  "schemaVersion": 1,
+  "id": "python",
+  "version": "1.0.0",
+  "title": "Python",
+  "description": "Python projects: syntax validation without execution and valid packaging metadata.",
+  "layer": "domain",
+  "appliesWhen": {
+    "anyFile": [
+      "pyproject.toml",
+      "setup.py",
+      "setup.cfg",
+      "requirements.txt"
+    ],
+    "anyExtension": [
+      ".py"
+    ]
+  },
+  "requires": {
+    "engineering-core": ">=1.0.0 <2.0.0"
+  },
+  "conflicts": [],
+  "compatibility": {
+    "syncode": ">=0.5.0 <1.0.0",
+    "agents": [
+      "claude",
+      "codex"
+    ]
+  },
+  "instructions": [
+    "instructions.md"
+  ],
+  "agentInstructions": {},
+  "skills": [],
+  "checks": [
+    {
+      "id": "python.syntax",
+      "builtin": "python-syntax",
+      "severity": "required",
+      "locked": false,
+      "description": "Every Python file compiles (parsed, never executed)."
+    },
+    {
+      "id": "python.pyproject",
+      "builtin": "pyproject-valid",
+      "severity": "advisory",
+      "locked": false,
+      "description": "pyproject.toml parses as TOML (requires Python 3.11+ tomllib)."
+    }
+  ],
+  "params": {
+    "maxFiles": 5000
+  },
+  "tools": []
+}

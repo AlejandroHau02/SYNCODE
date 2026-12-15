@@ -46,6 +46,14 @@ Los códigos son aditivos: no se renombran ni se reutilizan con otro significado
 | `operation-failed` | Otro rechazo controlado sin código específico. | Mostrar mensaje; Doctor. |
 | `interrupted` | Interrupción del usuario. | Doctor antes de continuar. |
 | `internal-error` | Fallo no previsto (posible defecto). | Doctor; reportar el defecto. |
+| `harness-invalid` | Manifiesto de harness inválido (esquema, archivos referenciados, validador desconocido). | Defecto del registro; no reintentar. |
+| `registry-integrity` | El registro de harnesses no coincide con `harnesses/REGISTRY.lock.json` (archivo añadido, eliminado o alterado) o contiene enlaces. | Revisar el cambio; regenerar el lock solo deliberadamente. |
+| `harness-unknown` | Id de harness, check o parámetro desconocido en la configuración del proyecto o en una dependencia. | Corregir `.syncode/harness.json`. |
+| `harness-conflict` | Harnesses incompatibles seleccionados a la vez, o se desactiva una dependencia requerida. | Corregir la configuración. |
+| `harness-cycle` | Ciclo en las dependencias entre harnesses. | Defecto del registro. |
+| `harness-incompatible` | Restricción de versión no satisfecha (dependencia o versión de SYNCODE). | Actualizar SYNCODE o ajustar la configuración. |
+| `policy-locked` | El proyecto intenta desactivar o rebajar una política bloqueada, o desactivar un harness que la contiene. | No es configurable por proyecto. |
+| `project-config-invalid` | `.syncode/harness.json` inválido o contradictorio. | Corregir el archivo. |
 
 ## Diagnóstico
 

@@ -1,0 +1,39 @@
+{
+  "schemaVersion": 1,
+  "id": "architecture",
+  "version": "1.0.0",
+  "title": "Architecture",
+  "description": "Plans and decision records for changes to boundaries, contracts and schemas.",
+  "layer": "global",
+  "appliesWhen": null,
+  "requires": {
+    "engineering-core": ">=1.0.0 <2.0.0"
+  },
+  "conflicts": [],
+  "compatibility": {
+    "syncode": ">=0.5.0 <1.0.0",
+    "agents": [
+      "claude",
+      "codex"
+    ]
+  },
+  "instructions": [
+    "instructions.md"
+  ],
+  "agentInstructions": {},
+  "skills": [
+    "architecture-review",
+    "backend-engineering"
+  ],
+  "checks": [
+    {
+      "id": "architecture.decision-records",
+      "builtin": "decision-records",
+      "severity": "advisory",
+      "locked": false,
+      "description": "Architecture decision records are present (ADR files or docs/adr, docs/decisions)."
+    }
+  ],
+  "params": {},
+  "tools": []
+}
