@@ -141,7 +141,7 @@ No se instaló ningún hook en perfiles reales ni se modificó configuración gl
 
 | Control | Resultado | Dónde |
 | --- | --- | --- |
-| Suite Python completa (L3) | 462 OK, 9 omitidas (symlinks sin privilegio en Windows); línea base auditada 428 → +34 pruebas nuevas en la revisión, +76 desde `e53cacfa` aprox. | Local, Windows 11, Python 3.12, sobre `4b1879b` |
+| Suite Python completa (L3) | 462 OK, 9 omitidas (symlinks sin privilegio en Windows); 389 OK en `61c7c8a`, la última medición registrada antes de la auditoría | Local, Windows 11, Python 3.12, sobre `4b1879b` |
 | Lock del registro | `65e9b4ebebd8` vigente; diff de manifiestos revisado (solo versiones, descripciones y el parámetro retirado `maxFileBytes`) | Local |
 | L1 self-hosting sin comandos | Todos los integrados `passed` salvo `python.pyproject` `skipped` (orientativo, sin `pyproject.toml`); comandos `blocked` a propósito; inventario completo (168 archivos, git) | Local |
 | Self-hosting con comandos aprobados (L4) | En CI (home efímero, aprobación del job como propietario). En local no se aprobaron comandos: AGENTS.md lo reserva al usuario | CI del PR #22 |
