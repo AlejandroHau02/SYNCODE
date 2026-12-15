@@ -802,8 +802,16 @@ def check_test_commands(ctx: Context) -> Result:
     tests = [c["id"] for c in ctx.commands if c.get("kind") == "test"]
     if tests:
         return Result("passed", "test command(s) declared: " + ", ".join(tests))
+    # Point at the project's own test entry points (names only: nothing is
+    # read or run), so the missing declaration is actionable.
+    hints = [name for name in ("package.json", "pyproject.toml", "Cargo.toml", "go.mod", "pom.xml")
+             if ctx.inventory.has(name)]
+    if any(f.startswith(("tests/", "test/")) or f.rsplit("/", 1)[-1].startswith("test_")
+           for f in ctx.inventory.files):
+        hints.append("test files")
     return Result("failed", "no test command declared in .syncode/harness.json "
-                            "(commands[].kind = \"test\")")
+                            "(commands[].kind = \"test\"); no tests were run",
+                  ["test entry points found: " + ", ".join(hints)] if hints else [])
 
 
 def check_python_syntax(ctx: Context) -> Result:

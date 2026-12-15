@@ -21,7 +21,8 @@ from pathlib import Path
 import re
 import sys
 
-from harness_registry import HARNESS_DIR, ROOT, Registry, load_registry
+from harness_checks import BUILTIN_NAMES
+from harness_registry import HARNESS_DIR, ROOT, Registry, load_registry, topological_order
 
 PROJECT_START = "<!-- syncode:harness:start -->"
 PROJECT_END = "<!-- syncode:harness:end -->"
@@ -90,7 +91,8 @@ def _expand(text: str, registry: Registry, root: Path) -> str:
 
 def global_instructions(target: str, registry: Registry | None = None, root: Path = ROOT) -> str:
     """Content of the global managed block (between markers) for one agent."""
-    registry = registry or load_registry(HARNESS_DIR)
+    # Same validation as the runtime and the catalog (builtins included).
+    registry = registry or load_registry(HARNESS_DIR, BUILTIN_NAMES)
     ordered = _global_order(registry)
     parts = [h.instructions for h in ordered if h.instructions]
     parts += [h.agent_instructions[target] for h in ordered if target in h.agent_instructions]
@@ -98,15 +100,10 @@ def global_instructions(target: str, registry: Registry | None = None, root: Pat
 
 
 def _global_order(registry: Registry):
-    selected = {h.id for h in registry.harnesses.values() if h.layer == "global"}
-    ordered: list[str] = []
-    while len(ordered) < len(selected):
-        ready = sorted(h for h in selected - set(ordered)
-                       if set(registry.harnesses[h].requires) <= set(ordered))
-        if not ready:
-            raise ValueError("cycle among global harnesses")
-        ordered.append(ready[0])
-    return [registry.harnesses[h] for h in ordered]
+    """Global harnesses in the runtime's order (dependencies are always global:
+    a global harness requiring a domain one is rejected by the registry)."""
+    selected = [h.id for h in registry.harnesses.values() if h.layer == "global"]
+    return [registry.harnesses[h] for h in topological_order(registry, selected)]
 
 
 def project_block(resolution) -> str:

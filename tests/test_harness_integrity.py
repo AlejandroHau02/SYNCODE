@@ -289,6 +289,27 @@ class CoverageTests(HarnessCase):
         return harness_checks.Context(self.project, inv, snapshot=harness_checks.snapshot(inv),
                                       observations=[])
 
+    @unittest.skipUnless(os.name == "nt", "junctions are a Windows feature")
+    def test_junction_is_recorded_and_never_followed(self):
+        import subprocess
+        outside = self.base / "outside"
+        write(outside, "creds.txt", f"key = {FAKE_KEY}\n")
+        write(self.project, "app.py", "x = 1\n")
+        made = subprocess.run(["cmd", "/C", "mklink", "/J", str(self.project / "linked"),
+                               str(outside)], capture_output=True)
+        if made.returncode:
+            self.skipTest("could not create a junction")
+        for repository in (False, True):
+            with self.subTest(git=repository):
+                if repository:
+                    self.git_init()
+                inv = harness_checks.inventory(self.project)
+                self.assertFalse([f for f in inv.files if f.startswith("linked/")])
+                if not repository:
+                    self.assertIn("linked", inv.links)
+                result = harness_checks.check_secrets(self.ctx())
+                self.assertEqual(result.status, "passed", result.details)
+
     def test_secret_beyond_the_old_size_limit_is_found(self):
         write(self.project, "big.txt", "a" * (2 * 1024 * 1024) + f"\nkey = {FAKE_KEY}\n")
         result = harness_checks.check_secrets(self.ctx())

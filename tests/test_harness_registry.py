@@ -174,6 +174,21 @@ class GraphTests(HarnessCase):
         self.assert_code("harness-cycle", [manifest("alpha", requires={"beta": "*"}),
                                            manifest("beta", requires={"alpha": "*"})])
 
+    def test_global_harness_cannot_require_a_domain_harness(self):
+        domain = dict(appliesWhen={"anyFile": ["x.txt"], "anyExtension": []}, layer="domain")
+        with self.assertRaises(reg.RegistryError) as caught:
+            reg.load_registry(make_registry(self.base / "reg", [
+                manifest("alpha", requires={"beta": "*"}), manifest("beta", **domain)]))
+        self.assertEqual(caught.exception.code, "harness-invalid")
+
+    def test_global_instructions_follow_the_runtime_order(self):
+        import harness_adapters as adapters
+        registry = reg.load_registry(make_registry(self.base / "reg", [
+            manifest("zeta"), manifest("alpha", requires={"zeta": "*"})]))
+        self.assertEqual([h.id for h in adapters._global_order(registry)], ["zeta", "alpha"])
+        resolution = runtime.resolve(runtime.discover(self.project), runtime.ProjectConfig(), registry)
+        self.assertEqual([a.harness.id for a in resolution.applied], ["zeta", "alpha"])
+
     def test_incompatible_dependency_version(self):
         self.assert_code("harness-incompatible", [manifest("alpha", requires={"beta": ">=2.0.0"}),
                                                   manifest("beta")])

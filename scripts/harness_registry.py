@@ -402,8 +402,32 @@ def load_registry(root: Path = HARNESS_DIR, builtins: frozenset[str] | None = No
             if dep not in harnesses:
                 raise RegistryError(f"{harness.id} requires unknown harness {dep}",
                                     code="harness-unknown")
+            if harness.layer == "global" and harnesses[dep].layer != "global":
+                # Globals always apply: a domain dependency would silently become
+                # global in every project and be missing from global instructions.
+                raise RegistryError(f"Global harness {harness.id} cannot require domain "
+                                    f"harness {dep}", code="harness-invalid")
         for other in harness.conflicts:
             if other not in harnesses:
                 raise RegistryError(f"{harness.id} conflicts with unknown harness {other}",
                                     code="harness-unknown")
     return Registry(harnesses, lock_digest)
+
+
+def topological_order(registry: Registry, selected) -> list[str]:
+    """Dependencies first; among ready harnesses, global before domain, then id.
+
+    The single ordering used by the runtime (resolution) and by the adapters
+    (global instructions), so both always agree.
+    """
+    selected = set(selected)
+    ordered: list[str] = []
+    while len(ordered) < len(selected):
+        ready = sorted((h for h in selected - set(ordered)
+                        if set(registry.get(h).requires) & selected <= set(ordered)),
+                       key=lambda h: (registry.get(h).layer != "global", h))
+        if not ready:
+            raise RegistryError("Harness dependency cycle among: " + ", ".join(sorted(selected - set(ordered))),
+                                code="harness-cycle")
+        ordered.append(ready[0])
+    return ordered

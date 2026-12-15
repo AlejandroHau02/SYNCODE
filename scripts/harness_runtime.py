@@ -29,7 +29,7 @@ from harness_checks import (
 )
 from harness_registry import (
     HARNESS_DIR, ID_RE, PARAM_RE, SYNCODE_VERSION, Harness, Registry, load_registry,
-    parse_version, satisfies,
+    parse_version, satisfies, topological_order,
 )
 from path_safety import is_link_or_reparse
 
@@ -328,13 +328,8 @@ def resolve(facts: Facts, config: ProjectConfig, registry: Registry) -> Resoluti
         if clash:
             raise HarnessError(f"Conflicting harnesses selected: {harness_id} conflicts with "
                                + ", ".join(clash), code="harness-conflict")
-    # Topological order (dependencies first), ties by id: deterministic.
-    ordered: list[str] = []
-    while len(ordered) < len(selected):
-        ready = sorted((h for h in selected - set(ordered)
-                        if set(registry.get(h).requires) <= set(ordered)),
-                       key=lambda h: (registry.get(h).layer != "global", h))
-        ordered.append(ready[0])
+    # Topological order (dependencies first), ties by layer and id: deterministic.
+    ordered = topological_order(registry, selected)
     applied = tuple(Applied(registry.get(h), *reasons[h]) for h in ordered)
     checks, params, sources = compose(applied, config)
     return Resolution(applied, checks, params, sources, config, registry, tuple(excluded))

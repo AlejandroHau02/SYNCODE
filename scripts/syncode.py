@@ -146,6 +146,56 @@ def cmd_verify(args) -> tuple[str, dict]:
     return status, {"evidence": document, "evidencePath": None if path is None else str(path)}
 
 
+def locate_project(start: Path | None) -> tuple[Path, str]:
+    """Nearest enclosing project: SYNCODE configuration or Git repository."""
+    start = runtime.project_root(start)
+    for candidate in (start, *start.parents):
+        if (candidate / runtime.CONFIG_RELATIVE).is_file():
+            return candidate, "SYNCODE configuration"
+        if (candidate / ".git").exists():
+            return candidate, "Git repository"
+    return start, "directory (no Git repository or SYNCODE configuration above it)"
+
+
+def cmd_inspect(args) -> tuple[str, dict]:
+    """Read-only look at any project, without `project init`.
+
+    Locates the enclosing project, resolves the harnesses, runs the built-in
+    validators (they only read files) and reads the evidence gate. It never
+    runs project commands, records evidence or writes anything: acceptance
+    still requires `verify` with approved commands.
+    """
+    root, found = locate_project(args.project)
+    facts, resolution = runtime.load(root)
+    document = runtime.verify(facts, resolution, False, run_commands=False)
+    current, _, _ = _current_binding(root)
+    gate = evidence.gate(_home(args), current)
+    commands = resolution.config.commands
+    inv = facts.to_json()["inventory"]
+    print(f"Project: {root} ({found})")
+    print("Harnesses: " + ", ".join(a.harness.id for a in resolution.applied))
+    print(f"Inventory: {inv['files']} files via {inv['source']}"
+          + ("" if inv["complete"] else " - INCOMPLETE: " + "; ".join(inv["problems"][:3])))
+    _print_checks(document["checks"])
+    findings = [c["id"] for c in document["checks"]
+                if c["severity"] == "required" and c["status"] in ("failed", "error")]
+    summary = {"acceptance": "not-evaluated", "testsRun": False,
+               "requiredFindings": findings, "inventoryComplete": inv["complete"],
+               "commandsDeclared": len(commands)}
+    print("Required findings: " + (", ".join(findings) or "none"))
+    print("Tests run: none (inspect never runs project commands). Acceptance is not "
+          "decided by inspect; `syncode verify` decides it.")
+    if not resolution.config.present:
+        print("No .syncode/harness.json: global and matched harnesses apply; no test "
+              "commands are declared (`syncode project init` adds one to fill in).")
+    elif commands:
+        print(f"Project commands: {len(commands)} declared (`syncode trust` to review them, "
+              "then `syncode verify`).")
+    print(f"Evidence gate: {gate['verdict']}")
+    return "ok", {"root": str(root), "foundBy": found, "summary": summary,
+                  "inspection": document, "gate": gate}
+
+
 def cmd_gate(args) -> tuple[str, dict]:
     root = runtime.project_root(args.project)
     current, _, _ = _current_binding(root)
@@ -191,7 +241,10 @@ def cmd_diagnose(args) -> tuple[str, dict]:
     import doctor
     home = _home(args)
     root = runtime.project_root(args.project)
-    report: dict = {"syncodeVersion": SYNCODE_VERSION}
+    from harness_adapters import quote, syncode_argv
+    report: dict = {"syncodeVersion": SYNCODE_VERSION,
+                    "runtime": {"launcher": " ".join(quote(a) for a in syncode_argv()),
+                                "python": sys.version.split()[0]}}
     try:
         report["registry"] = {"status": "ok", "lockDigest": verify_lock(HARNESS_DIR)}
     except SyncodeError as error:
@@ -201,6 +254,7 @@ def cmd_diagnose(args) -> tuple[str, dict]:
     except (OSError, ValueError) as error:
         report["global"] = {"status": "error", "message": str(error)}
     report["project"] = project_lifecycle.status(root, home)
+    print(f"Runtime: {report['runtime']['launcher']} (Python {report['runtime']['python']})")
     print(f"Registry: {report['registry']['status']}")
     glob = report["global"]
     if "clients" in glob:
@@ -339,6 +393,35 @@ def hook_stop(args) -> int:
     return 2
 
 
+def hook_session(args) -> int:
+    """SessionStart context (opt-in, read-only, never blocks).
+
+    Prints which project and harnesses apply and the evidence gate, so the
+    agent knows the acceptance criteria without `project init`. It runs no
+    validators and no project commands, writes nothing and always exits 0.
+    """
+    payload = _hook_payload()
+    start = getattr(args, "project", None) or payload.get("cwd") or os.environ.get("CLAUDE_PROJECT_DIR")
+    try:
+        root, found = locate_project(Path(start) if isinstance(start, str) and start else None)
+        current, facts, resolution = _current_binding(root)
+        gate = evidence.gate(_home(args), current)
+    except (OSError, ValueError) as error:
+        print(f"SYNCODE: harness context unavailable here ({error}).")
+        return 0
+    harnesses = ", ".join(a.harness.id for a in resolution.applied)
+    lines = [f"SYNCODE harness context for {root} ({found}).",
+             f"Applicable harnesses: {harnesses}.",
+             f"Recorded evidence: {gate['verdict']}. Before declaring work done, run "
+             f"`{_verify_command(root, args)}` and report its acceptance state."]
+    if not facts.inventory.complete:
+        lines.append("The inventory is incomplete: " + "; ".join(facts.inventory.problems[:2]) + ".")
+    if not resolution.config.present:
+        lines.append("This project has no .syncode/harness.json, so no test commands are declared.")
+    print("\n".join(lines))
+    return 0
+
+
 def _verify_command(root: Path, args) -> str:
     """Exact local command (hooks live in machine-local files, so paths are absolute)."""
     from harness_adapters import quote, syncode_argv
@@ -397,7 +480,7 @@ def _parser(json_errors: bool) -> ContractArgumentParser:
     harness.add_argument("action", choices=("list", "show", "lock"))
     harness.add_argument("id", nargs="?")
     harness.add_argument("--check", action="store_true", help="With lock: verify, do not write")
-    for name in ("discover", "resolve", "gate", "diagnose"):
+    for name in ("discover", "resolve", "gate", "diagnose", "inspect"):
         sub.add_parser(name, parents=[common])
     verify = sub.add_parser("verify", parents=[common])
     verify.add_argument("--no-record", action="store_true")
@@ -415,13 +498,14 @@ def _parser(json_errors: bool) -> ContractArgumentParser:
     proj.add_argument("--expect-plan", metavar="FINGERPRINT", default=None,
                       help="Apply only if the plan still has this fingerprint (from plan)")
     hook = sub.add_parser("hook", parents=[common])
-    hook.add_argument("event", choices=("stop", "guard"))
+    hook.add_argument("event", choices=("stop", "guard", "session"))
     return parser
 
 
 COMMANDS = {"harness": cmd_harness, "discover": cmd_discover, "resolve": cmd_resolve,
             "verify": cmd_verify, "gate": cmd_gate, "trust": cmd_trust,
-            "diagnose": cmd_diagnose, "project": cmd_project}
+            "diagnose": cmd_diagnose, "project": cmd_project, "inspect": cmd_inspect}
+HOOKS = {"stop": hook_stop, "guard": hook_guard, "session": hook_session}
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -435,7 +519,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         args = _parser(json_mode).parse_args(argv)
         if args.command == "hook":
-            return hook_stop(args) if args.event == "stop" else hook_guard(args)
+            return HOOKS[args.event](args)
         if args.command == "harness" and args.action == "show" and not args.id:
             raise SyncodeError("harness show requires a harness id", code="invalid-arguments")
         json_mode = args.format == "json"
