@@ -17,10 +17,8 @@ import json
 import os
 from pathlib import Path
 import re
-import shutil
 import subprocess
 import sys
-import tempfile
 import threading
 import time
 
@@ -942,51 +940,232 @@ def run_builtin(name: str, ctx: Context) -> Result:
 
 
 # --------------------------------------------------------------- commands
+# Output and process contract (docs/HARNESS_GUIDE.md, "Comandos"):
+# * output is drained while the command runs and only the last
+#   MAX_RETAINED_BYTES are kept in memory (no temporary file, no unbounded
+#   growth); secrets are masked over that window BEFORE the final cut to
+#   MAX_OUTPUT_CHARS, and truncation is stated with the byte count;
+# * Windows: the command is created suspended and assigned to a Job Object
+#   before it runs, so every descendant is in the job; POSIX: the command
+#   leads a new process group (a descendant that starts its own session
+#   escapes it, documented);
+# * after the command exits or times out, remaining descendants are stopped
+#   and their termination is confirmed within CLEANUP_TIMEOUT seconds; an
+#   unconfirmed cleanup is an explicit ``error``.
+MAX_RETAINED_BYTES = 64 * 1024
+CLEANUP_TIMEOUT = 10
+
+
 def redact(text: str) -> str:
-    """Mask high-confidence secrets (same patterns as security.secrets)."""
+    """Mask high-confidence secrets (same patterns as security.secrets).
+
+    Scope: the patterns of SECRET_PATTERNS only; other credentials, values in
+    other formats or printed environment variables are not recognised.
+    """
     for name, pattern in SECRET_PATTERNS:
         text = pattern.sub(f"[redacted {name}]", text)
     return text
 
 
-def _tail(handle) -> str:
-    """Last MAX_OUTPUT_CHARS of the captured output, read with a bounded size."""
-    handle.seek(0, os.SEEK_END)
-    size = handle.tell()
-    handle.seek(max(0, size - MAX_OUTPUT_CHARS * 4))
-    text = handle.read().decode("utf-8", "replace").replace("\r\n", "\n")
-    text = "".join(ch if ch in "\n\t" or ch.isprintable() else "?" for ch in text)
-    return redact(text[-MAX_OUTPUT_CHARS:])
+class _Drain(threading.Thread):
+    """Read a pipe to EOF keeping only a bounded tail in memory."""
 
+    def __init__(self, stream):
+        super().__init__(daemon=True)
+        self.stream = stream
+        self.tail = bytearray()
+        self.total = 0
 
-def _kill_tree(process: subprocess.Popen) -> None:
-    """Stop the command and the processes it started."""
-    if os.name == "nt":
-        taskkill = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "taskkill.exe"
+    def run(self):
         try:
-            subprocess.run([str(taskkill), "/T", "/F", "/PID", str(process.pid)],
-                           stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                           stderr=subprocess.DEVNULL, timeout=30, check=False)
-        except (OSError, subprocess.SubprocessError):
+            while True:
+                chunk = self.stream.read1(1 << 16)
+                if not chunk:
+                    break
+                self.total += len(chunk)
+                self.tail += chunk
+                if len(self.tail) > MAX_RETAINED_BYTES:
+                    del self.tail[:-MAX_RETAINED_BYTES]
+        except (OSError, ValueError):
             pass
-    else:
+
+    def text(self) -> str:
+        text = bytes(self.tail).decode("utf-8", "replace").replace("\r\n", "\n")
+        text = "".join(ch if ch in "\n\t" or ch.isprintable() else "?" for ch in text)
+        text = redact(text)  # mask over the whole retained window, then cut
+        if self.total > len(self.tail) or len(text) > MAX_OUTPUT_CHARS:
+            body = text[-(MAX_OUTPUT_CHARS - 100):]
+            text = (f"[output truncated: {self.total} bytes produced; last {len(body)} "
+                    "characters kept]\n") + body
+        return text
+
+
+if os.name == "nt":
+    import ctypes
+    from ctypes import wintypes
+
+    _k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    _k32.CreateJobObjectW.restype = wintypes.HANDLE
+    _k32.CreateJobObjectW.argtypes = (wintypes.LPVOID, wintypes.LPCWSTR)
+    _k32.SetInformationJobObject.argtypes = (wintypes.HANDLE, ctypes.c_int, wintypes.LPVOID,
+                                             wintypes.DWORD)
+    _k32.QueryInformationJobObject.argtypes = (wintypes.HANDLE, ctypes.c_int, wintypes.LPVOID,
+                                               wintypes.DWORD, wintypes.LPVOID)
+    _k32.AssignProcessToJobObject.argtypes = (wintypes.HANDLE, wintypes.HANDLE)
+    _k32.TerminateJobObject.argtypes = (wintypes.HANDLE, wintypes.UINT)
+    _k32.CloseHandle.argtypes = (wintypes.HANDLE,)
+    _k32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+    _k32.CreateToolhelp32Snapshot.argtypes = (wintypes.DWORD, wintypes.DWORD)
+    _k32.OpenThread.restype = wintypes.HANDLE
+    _k32.OpenThread.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+    _k32.ResumeThread.argtypes = (wintypes.HANDLE,)
+    _k32.ResumeThread.restype = wintypes.DWORD
+
+    class _IoCounters(ctypes.Structure):
+        _fields_ = [(n, ctypes.c_ulonglong) for n in (
+            "ReadOperationCount", "WriteOperationCount", "OtherOperationCount",
+            "ReadTransferCount", "WriteTransferCount", "OtherTransferCount")]
+
+    class _BasicLimit(ctypes.Structure):
+        _fields_ = [("PerProcessUserTimeLimit", ctypes.c_int64),
+                    ("PerJobUserTimeLimit", ctypes.c_int64), ("LimitFlags", wintypes.DWORD),
+                    ("MinimumWorkingSetSize", ctypes.c_size_t),
+                    ("MaximumWorkingSetSize", ctypes.c_size_t),
+                    ("ActiveProcessLimit", wintypes.DWORD), ("Affinity", ctypes.c_size_t),
+                    ("PriorityClass", wintypes.DWORD), ("SchedulingClass", wintypes.DWORD)]
+
+    class _ExtendedLimit(ctypes.Structure):
+        _fields_ = [("BasicLimitInformation", _BasicLimit), ("IoInfo", _IoCounters),
+                    ("ProcessMemoryLimit", ctypes.c_size_t), ("JobMemoryLimit", ctypes.c_size_t),
+                    ("PeakProcessMemoryUsed", ctypes.c_size_t),
+                    ("PeakJobMemoryUsed", ctypes.c_size_t)]
+
+    class _Accounting(ctypes.Structure):
+        _fields_ = [("TotalUserTime", ctypes.c_int64), ("TotalKernelTime", ctypes.c_int64),
+                    ("ThisPeriodTotalUserTime", ctypes.c_int64),
+                    ("ThisPeriodTotalKernelTime", ctypes.c_int64),
+                    ("TotalPageFaultCount", wintypes.DWORD), ("TotalProcesses", wintypes.DWORD),
+                    ("ActiveProcesses", wintypes.DWORD),
+                    ("TotalTerminatedProcesses", wintypes.DWORD)]
+
+    class _ThreadEntry(ctypes.Structure):
+        _fields_ = [("dwSize", wintypes.DWORD), ("cntUsage", wintypes.DWORD),
+                    ("th32ThreadID", wintypes.DWORD), ("th32OwnerProcessID", wintypes.DWORD),
+                    ("tpBasePri", ctypes.c_long), ("tpDeltaPri", ctypes.c_long),
+                    ("dwFlags", wintypes.DWORD)]
+
+    _k32.Thread32First.argtypes = (wintypes.HANDLE, ctypes.POINTER(_ThreadEntry))
+    _k32.Thread32Next.argtypes = (wintypes.HANDLE, ctypes.POINTER(_ThreadEntry))
+    _INVALID = wintypes.HANDLE(-1).value
+
+
+class _Supervisor:
+    """Contain a command's process tree and confirm that it is gone."""
+
+    CREATE_SUSPENDED = 0x00000004
+
+    def __init__(self):
+        self.job = None
+
+    def popen_kwargs(self) -> dict:
+        if os.name == "nt":
+            return {"creationflags": self.CREATE_SUSPENDED}
+        return {"start_new_session": True}
+
+    def attach(self, process: subprocess.Popen) -> None:
+        """Windows: job assignment before the first instruction runs."""
+        self.process = process
+        if os.name != "nt":
+            return
+        job = _k32.CreateJobObjectW(None, None)
+        if not job:
+            raise OSError(ctypes.get_last_error(), "CreateJobObject failed")
+        self.job = job
+        info = _ExtendedLimit()
+        info.BasicLimitInformation.LimitFlags = 0x2000  # KILL_ON_JOB_CLOSE
+        if not _k32.SetInformationJobObject(job, 9, ctypes.byref(info), ctypes.sizeof(info)):
+            raise OSError(ctypes.get_last_error(), "SetInformationJobObject failed")
+        if not _k32.AssignProcessToJobObject(job, int(process._handle)):
+            raise OSError(ctypes.get_last_error(), "AssignProcessToJobObject failed")
+        resumed = 0
+        snap = _k32.CreateToolhelp32Snapshot(0x4, 0)  # TH32CS_SNAPTHREAD
+        if snap == _INVALID:
+            raise OSError(ctypes.get_last_error(), "CreateToolhelp32Snapshot failed")
         try:
-            os.killpg(process.pid, 9)
+            entry = _ThreadEntry()
+            entry.dwSize = ctypes.sizeof(entry)
+            more = _k32.Thread32First(snap, ctypes.byref(entry))
+            while more:
+                if entry.th32OwnerProcessID == process.pid:
+                    thread = _k32.OpenThread(0x0002, False, entry.th32ThreadID)  # SUSPEND_RESUME
+                    if thread:
+                        if _k32.ResumeThread(thread) != 0xFFFFFFFF:
+                            resumed += 1
+                        _k32.CloseHandle(thread)
+                more = _k32.Thread32Next(snap, ctypes.byref(entry))
+        finally:
+            _k32.CloseHandle(snap)
+        if not resumed:
+            raise OSError(0, "could not resume the contained command")
+
+    def alive(self) -> int:
+        """Processes of the tree still running (the reaped leader excluded on POSIX)."""
+        if os.name == "nt":
+            info = _Accounting()
+            if not _k32.QueryInformationJobObject(self.job, 1, ctypes.byref(info),
+                                                  ctypes.sizeof(info), None):
+                return -1
+            return int(info.ActiveProcesses)
+        pgid = self.process.pid
+        if sys.platform.startswith("linux") and os.path.isdir("/proc"):
+            count = 0
+            for entry in os.listdir("/proc"):
+                if not entry.isdigit():
+                    continue
+                try:
+                    with open(f"/proc/{entry}/stat", "rb") as handle:
+                        fields = handle.read().rsplit(b")", 1)[1].split()
+                except OSError:
+                    continue
+                if int(fields[2]) == pgid and fields[0] != b"Z":
+                    count += 1
+            return count
+        try:
+            os.killpg(pgid, 0)
+            return 1
+        except ProcessLookupError:
+            return 0
+        except PermissionError:
+            return 1
+
+    def terminate(self) -> None:
+        if os.name == "nt":
+            if self.job:
+                _k32.TerminateJobObject(self.job, 1)
+            return
+        try:
+            os.killpg(self.process.pid, 9)
         except OSError:
             pass
-    try:
-        process.kill()
-    except OSError:
-        pass
+
+    def settle(self) -> int:
+        """Stop what is left and wait until nothing runs; return how many lingered."""
+        lingering = self.alive()
+        if lingering:
+            self.terminate()
+        deadline = time.monotonic() + CLEANUP_TIMEOUT
+        while self.alive() != 0 and time.monotonic() < deadline:
+            time.sleep(0.05)
+        return lingering
+
+    def close(self) -> None:
+        if os.name == "nt" and self.job:
+            _k32.CloseHandle(self.job)  # KILL_ON_JOB_CLOSE: nothing survives the handle
+            self.job = None
 
 
 def run_command(root: Path, command: dict) -> Result:
-    """Run one approved project command: no shell, literal argv, bounded.
-
-    Output goes to a temporary file (no pipe for grandchildren to hold open, no
-    unbounded memory); only its redacted tail is kept. On timeout the whole
-    process tree is stopped.
-    """
+    """Run one approved project command: no shell, literal argv, bounded, supervised."""
     argv = list(command["run"])
     executable = resolve_executable(argv[0], root)
     if executable is None:
@@ -997,26 +1176,57 @@ def run_command(root: Path, command: dict) -> Result:
         # Batch files reparse their arguments through cmd.exe; refuse implicit use.
         return Result("unsupported", f"{argv[0]} resolves to a batch file; declare the "
                                      "interpreter explicitly, e.g. [\"cmd\", \"/c\", ...]")
+    supervisor = _Supervisor()
     started = time.monotonic()
-    with tempfile.TemporaryFile() as output:
-        try:
-            process = subprocess.Popen([executable, *argv[1:]], cwd=root, shell=False,
-                                       stdin=subprocess.DEVNULL, stdout=output,
-                                       stderr=subprocess.STDOUT,
-                                       start_new_session=(os.name != "nt"))
-        except OSError as error:
-            return Result("error", f"could not start: {error.strerror or type(error).__name__}")
+    try:
+        process = subprocess.Popen([executable, *argv[1:]], cwd=root, shell=False,
+                                   stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                   stderr=subprocess.STDOUT, **supervisor.popen_kwargs())
+    except OSError as error:
+        return Result("error", f"could not start: {error.strerror or type(error).__name__}")
+    try:
+        supervisor.attach(process)
+    except OSError as error:
+        process.kill()
+        process.wait()
+        process.stdout.close()
+        supervisor.close()
+        return Result("error", "could not contain the command's process tree before it ran "
+                               f"({error.strerror or error}); it was stopped unrun")
+    drain = _Drain(process.stdout)
+    drain.start()
+    timed_out = False
+    try:
         try:
             returncode = process.wait(timeout=command["timeout"])
         except subprocess.TimeoutExpired:
-            _kill_tree(process)
+            timed_out = True
+            supervisor.terminate()
             try:
-                process.wait(timeout=30)
+                returncode = process.wait(timeout=CLEANUP_TIMEOUT)
             except subprocess.TimeoutExpired:
-                pass
-            return Result("error", f"timed out after {command['timeout']} s", [_tail(output)])
+                returncode = None
         elapsed = round(time.monotonic() - started, 2)
-        text = _tail(output)
+        lingering = supervisor.settle()
+        remaining = supervisor.alive()
+        drain.join(CLEANUP_TIMEOUT)
+    finally:
+        supervisor.close()
+    if drain.is_alive():  # a pipe holder outside the supervised tree
+        remaining = remaining or 1
+    try:
+        process.stdout.close()
+    except OSError:
+        pass
+    text = drain.text()
+    details = [text] if text else []
+    if remaining != 0 or returncode is None:
+        return Result("error", "could not confirm that the command's processes stopped "
+                               f"(cleanup did not finish within {CLEANUP_TIMEOUT} s)", details)
+    note = f"; {lingering} lingering process(es) stopped after it exited" if lingering and not timed_out else ""
+    if timed_out:
+        return Result("error", f"timed out after {command['timeout']} s; its process tree "
+                               "was stopped", details)
     if returncode == 0:
-        return Result("passed", f"exit 0 in {elapsed} s", [text] if text else [])
-    return Result("failed", f"exit {returncode} in {elapsed} s", [text])
+        return Result("passed", f"exit 0 in {elapsed} s{note}", details)
+    return Result("failed", f"exit {returncode} in {elapsed} s{note}", details)

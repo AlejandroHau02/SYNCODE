@@ -145,6 +145,11 @@ class TrustTests(EvidenceCase):
         (self.home / ".syncode" / "trust.json").write_text("{corrupt", encoding="utf-8")
         code, doc = self.run_project("trust")
         self.assertEqual((code, doc["error"]["code"]), (1, "integrity-mismatch"))
+        # verify never runs commands on an unreadable store; the state is explicit.
+        code, doc = self.verify()
+        self.assertEqual(doc["evidence"]["trust"]["state"], "error")
+        unit = [c for c in doc["evidence"]["checks"] if c["id"] == "project.unit"][0]
+        self.assertEqual(unit["status"], "blocked")
 
 
 class StopHookTests(EvidenceCase):

@@ -13,6 +13,7 @@ against a process of the same user that reads it (documented in ADR-0011).
 """
 from __future__ import annotations
 
+from contextlib import ExitStack, contextmanager
 from datetime import datetime, timezone
 import hashlib
 import hmac
@@ -21,11 +22,13 @@ import os
 from pathlib import Path
 import secrets
 import tempfile
+import time
 
 from cli_contract import SyncodeError
-from harness_checks import EVIDENCE_GITIGNORE
+from harness_checks import EVIDENCE_GITIGNORE, resolve_executable
 from path_safety import is_link_or_reparse
 from sync import ensure_safe
+from transaction import Scope, TransactionError, exclusive_home_lock
 
 STATE_DIR = ".syncode"
 TRUST_FILE = "trust.json"
@@ -77,15 +80,53 @@ def _read_bounded(path: Path, base: Path, limit: int) -> bytes | None:
 
 
 # ----------------------------------------------------------------------- trust
-def commands_digest(commands) -> str | None:
+# What an approval covers (docs/ADR-0011.md): every command's id, kind, argv,
+# timeout and severity, in execution order, plus the executable each argv[0]
+# resolves to when the user reviews it. It does not cover the executable's
+# bytes, scripts it loads, dependencies, interpreter behaviour or the inherited
+# environment: those remain the project owner's responsibility. Revocation
+# governs future runs; evidence already recorded keeps describing that run.
+TRUST_ALGORITHM = 2
+STATE_LOCK_TIMEOUT = 10.0
+STATE_SCOPE = Scope(".syncode/state-work", ".syncode/state.lock", lambda _rel: False, ())
+
+
+def resolved_commands(commands, root: Path) -> list[dict]:
+    """Commands in execution order with the executable a run would use now."""
+    out = []
+    for c in commands:
+        executable = resolve_executable(c["run"][0], root)
+        out.append({"id": c["id"], "kind": c["kind"], "run": list(c["run"]),
+                    "timeout": c["timeout"], "severity": c["severity"],
+                    "resolved": None if executable is None else os.path.normcase(executable)})
+    return out
+
+
+def commands_digest(commands, root: Path) -> str | None:
     if not commands:
         return None
-    # Everything that decides what runs and how its result counts: a later
-    # change of severity or timeout also needs a new approval.
-    canonical = sorted(({"id": c["id"], "kind": c["kind"], "run": list(c["run"]),
-                         "timeout": c["timeout"], "severity": c["severity"]} for c in commands),
-                       key=lambda c: c["id"])
-    return hashlib.sha256(_canonical(canonical)).hexdigest()
+    return hashlib.sha256(_canonical({"v": TRUST_ALGORITHM,
+                                      "commands": resolved_commands(commands, root)})).hexdigest()
+
+
+@contextmanager
+def _state_lock(home: Path):
+    """Serialize trust-store and key mutations across processes (bounded wait)."""
+    state = home / STATE_DIR
+    ensure_safe(state / TRUST_FILE, home)
+    state.mkdir(parents=True, exist_ok=True)
+    deadline = time.monotonic() + STATE_LOCK_TIMEOUT
+    with ExitStack() as stack:
+        while True:
+            try:
+                stack.enter_context(exclusive_home_lock(home, ensure_safe, STATE_SCOPE))
+                break
+            except TransactionError as error:
+                if error.code != "lock-busy" or time.monotonic() > deadline:
+                    raise SyncodeError("SYNCODE state is locked by another process; retry",
+                                       code="lock-busy") from None
+                time.sleep(0.05)
+        yield
 
 
 def _load_trust(home: Path) -> dict:
@@ -105,10 +146,14 @@ def _load_trust(home: Path) -> dict:
 
 
 def trust_status(home: Path, root: Path, commands) -> dict:
-    digest = commands_digest(commands)
+    """Approval state; a store that cannot be read is ``error`` (commands stay blocked)."""
+    digest = commands_digest(commands, root)
     if digest is None:
         return {"state": "none", "commandsDigest": None}
-    entry = _load_trust(home)["projects"].get(project_key(root))
+    try:
+        entry = _load_trust(home)["projects"].get(project_key(root))
+    except (OSError, SyncodeError) as error:
+        return {"state": "error", "commandsDigest": digest, "message": str(error)}
     if not isinstance(entry, dict):
         return {"state": "not-approved", "commandsDigest": digest}
     if entry.get("commandsSha256") != digest:
@@ -119,53 +164,55 @@ def trust_status(home: Path, root: Path, commands) -> dict:
 
 def approve(home: Path, root: Path, commands, expected: str) -> dict:
     """Record approval only for the exact command set the user reviewed."""
-    digest = commands_digest(commands)
+    digest = commands_digest(commands, root)
     if digest is None:
         raise SyncodeError("The project declares no commands to approve", code="invalid-arguments")
     if expected != digest:
-        raise SyncodeError("The project commands changed since they were shown; review them "
-                           "again (nothing was approved)", code="stale-plan")
-    data = _load_trust(home)
-    data["projects"][project_key(root)] = {
-        "commandsSha256": digest,
-        "approvedAt": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-    }
-    _atomic_write(home / STATE_DIR / TRUST_FILE, home,
-                  (json.dumps(data, indent=2, sort_keys=True) + "\n").encode("utf-8"))
+        raise SyncodeError("The project commands (or the executables they resolve to) changed "
+                           "since they were shown; review them again (nothing was approved)",
+                           code="stale-plan")
+    with _state_lock(home):
+        data = _load_trust(home)
+        data["projects"][project_key(root)] = {
+            "commandsSha256": digest,
+            "approvedAt": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        }
+        _atomic_write(home / STATE_DIR / TRUST_FILE, home,
+                      (json.dumps(data, indent=2, sort_keys=True) + "\n").encode("utf-8"))
     return trust_status(home, root, commands)
 
 
 def revoke(home: Path, root: Path) -> bool:
-    data = _load_trust(home)
-    removed = data["projects"].pop(project_key(root), None) is not None
-    if removed:
-        _atomic_write(home / STATE_DIR / TRUST_FILE, home,
-                      (json.dumps(data, indent=2, sort_keys=True) + "\n").encode("utf-8"))
+    with _state_lock(home):
+        data = _load_trust(home)
+        removed = data["projects"].pop(project_key(root), None) is not None
+        if removed:
+            _atomic_write(home / STATE_DIR / TRUST_FILE, home,
+                          (json.dumps(data, indent=2, sort_keys=True) + "\n").encode("utf-8"))
     return removed
 
 
 # ------------------------------------------------------------------------ keys
-def _key(home: Path, create: bool) -> bytes | None:
-    path = home / STATE_DIR / KEY_FILE
-    raw = _read_bounded(path, home, 1024)
-    if raw is None:
-        if not create:
-            return None
-        ensure_safe(path, home)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        ensure_safe(path, home)
-        try:
-            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0),
-                         0o600)
-        except FileExistsError:
-            return _key(home, create=False)
-        with os.fdopen(fd, "wb") as handle:
-            handle.write(secrets.token_hex(32).encode("ascii") + b"\n")
-        raw = path.read_bytes()
+def _parse_key(raw: bytes, path: Path) -> bytes:
     text = raw.decode("ascii", "replace").strip()
     if len(text) != 64 or any(c not in "0123456789abcdef" for c in text):
         raise SyncodeError(f"Evidence key is corrupt: {path}", code="integrity-mismatch")
     return bytes.fromhex(text)
+
+
+def _key(home: Path, create: bool) -> bytes | None:
+    """The local HMAC key. Created once, under the state lock, by atomic publish:
+    a concurrent reader sees no key or the whole key, never a partial file."""
+    path = home / STATE_DIR / KEY_FILE
+    raw = _read_bounded(path, home, 1024)
+    if raw is not None or not create:
+        return None if raw is None else _parse_key(raw, path)
+    with _state_lock(home):
+        raw = _read_bounded(path, home, 1024)
+        if raw is None:
+            raw = secrets.token_hex(32).encode("ascii") + b"\n"
+            _atomic_write(path, home, raw)
+    return _parse_key(raw, path)
 
 
 def sign(document: dict, key: bytes) -> str:

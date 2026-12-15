@@ -139,6 +139,8 @@ def cmd_verify(args) -> tuple[str, dict]:
     print(f"Acceptance: {verdict['state'].upper()} - {verdict['reason']}")
     if trust["state"] in ("not-approved", "changed"):
         print("Project commands are not approved; review them with `syncode trust`.")
+    elif trust["state"] == "error":
+        print(f"Project commands were not run: the trust store is unreadable ({trust['message']}).")
     print(f"Evidence: {path}" if path else "Evidence: not recorded (--no-record)")
     status = "accepted" if verdict["state"] == "accepted" else verdict["state"]
     return status, {"evidence": document, "evidencePath": None if path is None else str(path)}
@@ -168,17 +170,21 @@ def cmd_trust(args) -> tuple[str, dict]:
         print(f"Approved {len(config.commands)} command(s) for {root}.")
         return "ok", {"trust": status}
     status = evidence.trust_status(home, root, config.commands)
+    if status["state"] == "error":
+        raise SyncodeError(status["message"], code="integrity-mismatch")
     print(f"Project: {root}")
     if not config.commands:
         print("No commands declared in .syncode/harness.json.")
-    for command in config.commands:
-        print(f"  {command['id']} ({command['kind']}, {command['timeout']} s): "
-              + " ".join(command["run"]))
+    resolved = evidence.resolved_commands(config.commands, root)
+    for index, command in enumerate(resolved, 1):
+        print(f"  {index}. {command['id']} ({command['kind']}, {command['severity']}, "
+              f"{command['timeout']} s): " + " ".join(command["run"]))
+        print(f"     runs: {command['resolved'] or 'NOT FOUND outside the project'}")
     print(f"Trust: {status['state']}")
     if status["state"] in ("not-approved", "changed"):
         print("Review the commands above. To approve exactly these, the user runs:")
         print(f"  syncode trust --project . --approve {status['commandsDigest']}")
-    return "ok", {"trust": status, "commands": [dict(c) for c in config.commands]}
+    return "ok", {"trust": status, "commands": resolved}
 
 
 def cmd_diagnose(args) -> tuple[str, dict]:

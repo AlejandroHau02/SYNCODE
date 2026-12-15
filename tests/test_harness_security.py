@@ -171,5 +171,92 @@ class CommandOutputTests(HarnessCase):
         self.assertTrue(result.details[0].rstrip().endswith("END"))
 
 
+class ApprovalIdentityTests(HarnessCase):
+    """HD-05: what an approval covers and how the trust store behaves concurrently."""
+
+    def commands(self, *ids):
+        return [{"id": i, "kind": "test", "run": python_command("pass")} for i in ids]
+
+    def test_execution_order_is_part_of_the_approval(self):
+        config(self.project, commands=self.commands("a", "b"))
+        self.approve()
+        config(self.project, commands=self.commands("b", "a"))
+        self.assertEqual(self.run_project("trust")[1]["trust"]["state"], "changed")
+
+    def test_resolved_executable_is_shown_and_bound(self):
+        config(self.project, commands=[{"id": "unit", "kind": "test", "run": ["python", "-c", "pass"]}])
+        code, doc = self.run_project("trust")
+        shown = doc["commands"][0]["resolved"]
+        self.assertTrue(shown and Path(shown).is_absolute(), doc)
+        self.approve()
+        other = self.base / "otherbin"
+        other.mkdir()
+        target = other / Path(sys.executable).name
+        target.write_bytes(Path(sys.executable).read_bytes()[:16])  # a different "python"
+        if os.name != "nt":
+            target.chmod(0o755)
+        with mock.patch.dict(os.environ, {"PATH": str(other) + os.pathsep + os.environ["PATH"]}):
+            state = self.run_project("trust")[1]["trust"]["state"]
+        self.assertEqual(state, "changed", "a different executable must need a new approval")
+
+    def test_concurrent_approvals_are_not_lost(self):
+        import threading
+        import harness_evidence as evidence
+        projects = []
+        for index in range(4):
+            root = self.base / f"p{index}"
+            root.mkdir()
+            projects.append(root)
+        commands = runtime._validate_command({"id": "unit", "kind": "test",
+                                              "run": python_command("pass")}),
+        errors = []
+
+        def approve(root):
+            try:
+                for _ in range(5):
+                    evidence.approve(self.home, root, commands,
+                                     evidence.commands_digest(commands, root))
+            except Exception as error:  # noqa: BLE001
+                errors.append(error)
+        threads = [threading.Thread(target=approve, args=(root,)) for root in projects]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        self.assertEqual(errors, [])
+        store = json.loads((self.home / ".syncode" / "trust.json").read_text(encoding="utf-8"))
+        self.assertEqual(len(store["projects"]), 4)
+
+    def test_concurrent_key_creation_yields_one_key(self):
+        import threading
+        import harness_evidence as evidence
+        keys, errors = [], []
+
+        def create():
+            try:
+                keys.append(evidence._key(self.home, create=True))
+            except Exception as error:  # noqa: BLE001
+                errors.append(error)
+        threads = [threading.Thread(target=create) for _ in range(8)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        self.assertEqual(errors, [])
+        self.assertEqual(len(set(keys)), 1)
+
+    def test_revocation_governs_future_runs_not_recorded_evidence(self):
+        write(self.project, "README.md", "# demo\n")
+        config(self.project, commands=self.commands("unit"))
+        self.approve()
+        code, doc = self.run_project("verify")
+        self.assertEqual(doc["status"], "accepted", doc)
+        self.run_project("trust", "--revoke")
+        self.assertEqual(self.run_project("gate")[1]["gate"]["verdict"], "accepted")
+        code, doc = self.run_project("verify")
+        unit = [c for c in doc["evidence"]["checks"] if c["id"] == "project.unit"][0]
+        self.assertEqual(unit["status"], "blocked")
+
+
 if __name__ == "__main__":
     unittest.main()
