@@ -283,9 +283,13 @@ def cmd_project(args) -> tuple[str, dict]:
             print(line)
         return "ok", {"project": report}
     if action == "recover":
-        outcome = project_lifecycle.recover(root, _home(args))
+        outcome, kept = project_lifecycle.recover(root, _home(args))
         print(f"RECOVERED ({outcome})" if outcome else "NO PENDING TRANSACTION")
-        return ("recovered" if outcome else "no-pending-transaction"), {"outcome": outcome}
+        for path in kept:
+            print(f"KEEP {path} (its ownership could not be established after the "
+                  "interruption; SYNCODE no longer claims it — review it)")
+        return ("recovered" if outcome else "no-pending-transaction"), {"outcome": outcome,
+                                                                        "kept": kept}
     uninstall = action == "uninstall"
     if action in ("plan", "apply", "uninstall"):
         # Hooks gate exactly this project, whatever directory a session starts

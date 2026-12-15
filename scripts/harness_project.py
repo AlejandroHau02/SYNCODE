@@ -143,26 +143,34 @@ def _remove_empty(root: Path, relatives, expect: dict) -> list[str]:
     return removed
 
 
-def _reconcile(home: Path, root: Path, record: dict | None) -> str | None:
+def _reconcile(home: Path, root: Path, record: dict | None) -> tuple[str | None, list[str]]:
     """Finish or drop an interrupted ownership intent (project lock held).
 
-    The batch committed iff every planned destination holds its planned bytes
-    (a planned removal may already be gone); otherwise it never applied or was
-    rolled back, and ownership stays as it was.
+    Returns the outcome and the planned removals that were kept. The content
+    batch committed iff every planned destination that is not a removal holds
+    its planned bytes (with only removals, iff each one is gone or unchanged);
+    otherwise it never applied or was rolled back and ownership stays as it
+    was. Recovery never deletes: a planned removal that is gone is done; one
+    still present may be SYNCODE's file or one the user recreated (even with
+    the same bytes), so the file is kept, SYNCODE stops claiming it and the
+    path is reported.
     """
     pending = record and record["pending"]
     if not pending:
-        return None
+        return None, []
     if (root / PROJECT_SCOPE.work_dir).exists():
-        return None  # the transaction itself must be recovered first
-    committed = all(_sha_of(root, rel) == sha or (rel in pending["remove"] and _sha_of(root, rel) is None)
-                    for rel, sha in pending["expect"].items())
-    if committed:
-        _remove_empty(root, pending["remove"], pending["expect"])
-        _write_record(home, root, set(pending["owned"]))
-        return "ownership-completed"
-    _write_record(home, root, set(record["created"]))
-    return "ownership-rolled-back"
+        return None, []  # the transaction itself must be recovered first
+    current = {rel: _sha_of(root, rel) for rel in pending["expect"]}
+    removals = set(pending["remove"])
+    writes = [rel for rel in pending["expect"] if rel not in removals]
+    if writes:
+        committed = all(current[rel] == pending["expect"][rel] for rel in writes)
+    else:
+        committed = all(current[rel] in (None, pending["expect"][rel]) for rel in removals)
+    kept = sorted(rel for rel in removals if _sha_of(root, rel) is not None)
+    owned = set(pending["owned"]) if committed else set(record["created"])
+    _write_record(home, root, owned - set(kept))
+    return ("ownership-completed" if committed else "ownership-rolled-back"), kept
 
 
 # ----------------------------------------------------------------- managed text
@@ -410,14 +418,11 @@ def run(root: Path, agents: tuple[str, ...], hooks: bool, uninstall: bool, apply
                                code="transaction-pending")
     record = _read_record(home, root)
     if record and record["pending"]:
-        if not apply:  # a preview never changes anything, not even to finish a recovery
-            raise TransactionError("An earlier project operation did not finish recording "
-                                   "ownership; run `syncode project recover`",
-                                   code="transaction-pending")
-        _prepare_state_dir(root)
-        with exclusive_home_lock(root, ensure_safe, PROJECT_SCOPE):
-            _reconcile(home, root, _read_record(home, root))
-        record = _read_record(home, root)
+        # Never plan or apply over another operation's unfinished intent; only
+        # `project recover` resolves it (a preview stays free of effects).
+        raise TransactionError("An earlier project operation did not finish recording "
+                               "ownership; run `syncode project recover`",
+                               code="transaction-pending")
     created = set(record["created"]) if record else set()
     changes, removals, kept = build_plan(root, agents, hooks, uninstall, hook_args, created)
     planned = fingerprint(root, agents, hooks, uninstall, hook_args, changes, removals)
@@ -439,7 +444,7 @@ def run(root: Path, agents: tuple[str, ...], hooks: bool, uninstall: bool, apply
         owned -= {INSTRUCTIONS[a] for a in agents} | {HOOK_FILES[a] for a in agents}
     else:
         owned |= {c.path.relative_to(root).as_posix() for c in changes if c.kind == "CREATE"}
-    state = {"intent": None, "removed": []}
+    state = {"intent": None, "removed": [], "finishing": False}
 
     def locked_plan():
         # Ownership read again under the lock: a concurrent operation that
@@ -466,6 +471,7 @@ def run(root: Path, agents: tuple[str, ...], hooks: bool, uninstall: bool, apply
     def finish(applied):
         # Under the same lock, right after the commit point: no window between.
         intent = state["intent"]
+        state["finishing"] = True  # from here files may have changed even without a batch
         state["removed"] = _remove_empty(root, intent["remove"], intent["expect"])
         _write_record(home, root, set(intent["owned"]))
 
@@ -474,14 +480,13 @@ def run(root: Path, agents: tuple[str, ...], hooks: bool, uninstall: bool, apply
                                             ensure_safe, report=report, scope=scope,
                                             after_commit=finish)
     except BaseException as error:
-        if state["intent"] is not None and report.outcome in ("not-started", "rolled-back"):
-            try:  # nothing changed in the project: drop the intent
-                _write_record(home, root, created)
-            except (OSError, ValueError):
-                pass  # reconciled later from the files' bytes
+        unchanged = (not state["finishing"]
+                     and report.outcome in ("not-started", "rolled-back"))
+        if state["intent"] is not None and unchanged:
+            _drop_own_intent(home, root, state["intent"])
         if isinstance(error, TransactionError):
             raise _project_wording(error) from error
-        if report.outcome == "committed" and isinstance(error, (OSError, ValueError)):
+        if state["intent"] is not None and not unchanged and isinstance(error, (OSError, ValueError)):
             raise SyncodeError(f"Changes were applied, but recording SYNCODE's ownership did "
                                f"not finish ({error}); run `syncode project recover`",
                                code="recovery-required") from error
@@ -489,6 +494,24 @@ def run(root: Path, agents: tuple[str, ...], hooks: bool, uninstall: bool, apply
     result.update(changes=_describe(applied, root), applied=True, outcome=report.outcome,
                   status="applied", removed=state["removed"])
     return result
+
+
+def _drop_own_intent(home: Path, root: Path, intent: dict) -> None:
+    """Withdraw this operation's intent after a failure that changed nothing.
+
+    The batch's lock is already released, so the record is changed only under
+    the project lock again and only if it still holds exactly this intent:
+    another operation (or `project recover`) may have resolved it and
+    published ownership meanwhile. If that cannot be done, the intent stays
+    for `project recover`, which decides from the files' bytes.
+    """
+    try:
+        with exclusive_home_lock(root, ensure_safe, PROJECT_SCOPE):
+            current = _read_record(home, root)
+            if current and current["pending"] == intent:
+                _write_record(home, root, set(current["created"]))
+    except (TransactionError, SyncodeError, OSError, ValueError):
+        pass
 
 
 def _project_wording(error: TransactionError) -> TransactionError:
@@ -499,20 +522,25 @@ def _project_wording(error: TransactionError) -> TransactionError:
                             code=error.code)
 
 
-def recover(root: Path, home: Path) -> str | None:
-    """Recover an interrupted transaction, then finish or drop its ownership intent."""
+def recover(root: Path, home: Path) -> tuple[str | None, list[str]]:
+    """Recover an interrupted transaction, then finish or drop its ownership intent.
+
+    Returns the outcome (None when nothing was pending) and the paths kept
+    because their ownership could not be established. Idempotent.
+    """
     report = TransactionReport()
     try:
         outcome = transaction.recover(root, ensure_safe, report, scope=scope_for(home, root))
     except TransactionError as error:
         raise _project_wording(error) from error
+    kept: list[str] = []
     record = _read_record(home, root)
     if record and record["pending"]:
         _prepare_state_dir(root)
         with exclusive_home_lock(root, ensure_safe, PROJECT_SCOPE):
-            reconciled = _reconcile(home, root, _read_record(home, root))
+            reconciled, kept = _reconcile(home, root, _read_record(home, root))
         outcome = outcome or reconciled
-    return outcome
+    return outcome, kept
 
 
 def init(root: Path) -> Path | None:

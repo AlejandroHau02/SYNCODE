@@ -305,6 +305,172 @@ class ConcurrentOwnershipTests(LifecycleCase):
         self.assertEqual(self.record(), before)
 
 
+class FailedIntentTests(LifecycleCase):
+    """RG-01: a failed operation never discards or overwrites another's intent,
+    and recovery never deletes a file whose ownership it cannot establish."""
+
+    def record(self):
+        path = lifecycle.store_dir(self.home, self.project) / lifecycle.RECORD
+        return json.loads(path.read_text("utf-8")) if path.exists() else None
+
+    def apply_claude(self):
+        return lifecycle.run(self.project, ("claude",), hooks=False, uninstall=False,
+                             apply=True, home=self.home)
+
+    def fail_codex_after_lock(self, in_window):
+        """Run a codex apply whose batch fails and rolls back; ``in_window``
+        runs after its lock is released and before its error handler."""
+        real_apply = lifecycle.apply_planned_transaction
+        real_write = lifecycle.write_with_backup
+        seen = []
+
+        def apply_then_window(*args, **kwargs):
+            try:
+                return real_apply(*args, **kwargs)
+            finally:
+                with mock.patch.object(lifecycle, "apply_planned_transaction", real_apply), \
+                        mock.patch.object(lifecycle, "write_with_backup", real_write):
+                    seen.append(in_window())
+
+        def fail(change, home, create_backup=True):
+            raise OSError("disk full")
+        with mock.patch.object(lifecycle, "apply_planned_transaction", apply_then_window), \
+                mock.patch.object(lifecycle, "write_with_backup", fail):
+            with self.assertRaises(OSError):
+                lifecycle.run(self.project, ("codex",), hooks=False, uninstall=False,
+                              apply=True, home=self.home)
+        return seen[0]
+
+    def test_operation_in_the_window_never_proceeds_over_a_pending_intent(self):
+        # Reproduction on 0a429b5: B applied and recorded CLAUDE.md; A's error
+        # handler then published its stale ownership, `[]`.
+        def other():
+            with self.assertRaises(transaction.TransactionError) as caught:
+                self.apply_claude()
+            return caught.exception.code
+        self.assertEqual(self.fail_codex_after_lock(other), "transaction-pending")
+        self.assertFalse((self.project / "CLAUDE.md").exists())
+        self.assertEqual(self.record()["created"], [])
+        self.assertNotIn("pending", self.record())  # A withdrew only its own intent
+        self.assertEqual(self.apply_claude()["status"], "applied")
+        self.assertEqual(self.record()["created"], ["CLAUDE.md"])
+
+    def test_failed_operation_never_overwrites_ownership_published_meanwhile(self):
+        def recover_then_apply():
+            self.assertEqual(lifecycle.recover(self.project, self.home),
+                             ("ownership-rolled-back", []))
+            return self.apply_claude()["status"]
+        self.assertEqual(self.fail_codex_after_lock(recover_then_apply), "applied")
+        self.assertEqual(self.record()["created"], ["CLAUDE.md"])
+        self.assertNotIn("pending", self.record())
+        self.proj("uninstall", "--agents", "claude", "--apply")
+        self.assertFalse((self.project / "CLAUDE.md").exists())  # still owned, so removed
+
+    def test_failed_operation_never_discards_another_pending_intent(self):
+        real = lifecycle._write_record
+
+        def recover_then_interrupted_apply():
+            lifecycle.recover(self.project, self.home)
+
+            def fail_final(home, root, created, pending=None):
+                if pending is None:
+                    raise OSError("disk full")
+                return real(home, root, created, pending)
+            with mock.patch.object(lifecycle, "_write_record", fail_final):
+                with self.assertRaises(lifecycle.SyncodeError) as caught:
+                    self.apply_claude()
+            return caught.exception.code
+        self.assertEqual(self.fail_codex_after_lock(recover_then_interrupted_apply),
+                         "recovery-required")
+        pending = self.record()["pending"]
+        self.assertIsNotNone(pending)  # the other operation's intent survives
+        self.assertIn("CLAUDE.md", pending["owned"])
+        self.assertEqual(lifecycle.recover(self.project, self.home), ("ownership-completed", []))
+        self.assertEqual(self.record()["created"], ["CLAUDE.md"])
+
+    def test_intent_that_cannot_be_withdrawn_is_rolled_back_by_recover(self):
+        busy = mock.patch.object(lifecycle, "exclusive_home_lock", side_effect=transaction.
+                                 TransactionError("busy", code="lock-busy"))
+        self.fail_codex_after_lock(busy.start)  # the handler cannot take the lock
+        busy.stop()
+        self.assertIsNotNone(self.record()["pending"])  # left for recovery
+        self.assertEqual(lifecycle.recover(self.project, self.home),
+                         ("ownership-rolled-back", []))
+        self.assertEqual(self.record()["created"], [])
+        self.assertFalse((self.project / "AGENTS.md").exists())
+        self.assertEqual(lifecycle.recover(self.project, self.home), (None, []))
+
+    def removal_only_uninstall_failing_after_the_deletion(self):
+        self.proj("apply", "--agents", "codex")
+        agents = self.project / "AGENTS.md"
+        agents.write_text(lifecycle.strip_block(agents.read_text("utf-8")), "utf-8")
+        failed = []
+        real = lifecycle._write_record
+
+        def fail_final_once(home, root, created, pending=None):
+            if pending is None and not failed:
+                failed.append(True)
+                raise OSError("disk full")
+            return real(home, root, created, pending)
+        with mock.patch.object(lifecycle, "_write_record", fail_final_once):
+            code, doc = self.proj("uninstall", "--agents", "codex", "--apply")
+        self.assertEqual((code, doc["error"]["code"]), (1, "recovery-required"), doc)
+        self.assertFalse(agents.exists())
+        self.assertIsNotNone(self.record()["pending"])  # not dropped: the file was deleted
+        return agents
+
+    def test_removal_only_batch_keeps_its_intent_and_recovers(self):
+        # Reproduction on 0a429b5: the intent was dropped, the record still
+        # claimed AGENTS.md, `recover` returned None, and the next uninstall
+        # deleted a file the user had created.
+        agents = self.removal_only_uninstall_failing_after_the_deletion()
+        self.assertEqual(self.proj("status")[1]["project"]["transaction"], "pending-recovery")
+        code, doc = self.proj("recover")
+        self.assertEqual((doc["outcome"], doc["kept"]), ("ownership-completed", []), doc)
+        self.assertEqual(self.record()["created"], [])
+        self.assertEqual(self.proj("recover")[1]["status"], "no-pending-transaction")
+        agents.write_bytes(b"  \t\r\n")  # the user's own file
+        self.proj("uninstall", "--agents", "codex", "--apply")
+        self.assertEqual(agents.read_bytes(), b"  \t\r\n")
+
+    def test_file_recreated_before_recovery_is_kept_even_with_identical_bytes(self):
+        agents = self.removal_only_uninstall_failing_after_the_deletion()
+        agents.write_bytes(b"")  # same bytes SYNCODE had planned to remove
+        code, doc = self.proj("recover")
+        self.assertEqual((doc["outcome"], doc["kept"]), ("ownership-completed", ["AGENTS.md"]),
+                         doc)
+        self.assertTrue(agents.exists())
+        self.assertNotIn("AGENTS.md", self.record()["created"])
+        for _ in range(2):  # idempotent
+            self.assertEqual(lifecycle.recover(self.project, self.home), (None, []))
+        code, doc = self.proj("uninstall", "--agents", "codex", "--apply")
+        self.assertTrue(agents.exists())
+
+    def test_interrupted_uninstall_never_deletes_during_recovery(self):
+        self.proj("apply", "--agents", "codex")
+        agents = self.project / "AGENTS.md"
+        with mock.patch.object(lifecycle, "_remove_empty", side_effect=KeyboardInterrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                lifecycle.run(self.project, ("codex",), hooks=False, uninstall=True, apply=True,
+                              home=self.home)
+        self.assertEqual(agents.read_bytes(), b"")  # block removed, file not yet deleted
+        self.assertEqual(lifecycle.recover(self.project, self.home),
+                         ("ownership-completed", ["AGENTS.md"]))
+        self.assertTrue(agents.exists())  # ambiguous ownership: kept and reported
+        self.assertEqual(self.record()["created"], [])
+
+    def test_new_operations_refuse_a_pending_intent_without_side_effects(self):
+        self.removal_only_uninstall_failing_after_the_deletion()
+        before = self.record()
+        for action in (("apply", "--agents", "claude"), ("plan", "--agents", "claude"),
+                       ("uninstall", "--agents", "codex", "--apply")):
+            with self.subTest(action=action[0]):
+                code, doc = self.proj(*action)
+                self.assertEqual((code, doc["error"]["code"]), (1, "transaction-pending"), doc)
+                self.assertEqual(self.record(), before)
+                self.assertFalse((self.project / "CLAUDE.md").exists())
+
+
 class BlankPreservationTests(LifecycleCase):
     def test_blank_only_file_round_trips_byte_for_byte(self):
         # Reproduction on 2e707b1: six bytes of blanks came back as an empty file.
