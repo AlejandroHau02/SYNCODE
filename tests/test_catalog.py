@@ -32,6 +32,18 @@ def tree(home: Path) -> list[tuple[str, int, bytes | None]]:
 
 
 class CatalogTests(unittest.TestCase):
+    def test_harnesses_are_the_active_catalog_and_specialists_are_legacy(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            code, data = run_json(["--home", tmp, "--format", "json"])
+        self.assertEqual(code, 0)
+        ids = [h["id"] for h in data["harnesses"]]
+        self.assertEqual(ids[:6], sorted(ids[:6]))  # globals first, then domains
+        self.assertEqual(len(ids), 9)
+        security = next(h for h in data["harnesses"] if h["id"] == "security")
+        self.assertTrue(all(c["locked"] for c in security["checks"]))
+        legacy = [c.get("legacy") for c in data["components"] if c["kind"] == "specialist"]
+        self.assertTrue(legacy and all(legacy))
+
     def test_components_come_from_the_real_sources(self):
         with tempfile.TemporaryDirectory() as tmp:
             code, data = run_json(["--home", tmp, "--format", "json"])

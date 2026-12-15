@@ -166,6 +166,26 @@ class StopHookTests(EvidenceCase):
         self.verify()                                # rejected but current and reported
         self.assertEqual(self.hook({}), 0)
 
+    def test_block_message_gives_the_exact_local_verify_command(self):
+        # Found by a real Claude Code run: "syncode verify" alone is not runnable
+        # when the global instructions are absent or outdated.
+        from unittest.mock import patch
+        import syncode
+        messages = []
+        with patch.object(syncode, "diagnostic", messages.append):
+            self.assertEqual(self.hook({}), 2)
+        self.assertIn("scripts/syncode.py verify --project " + self.project.as_posix(), messages[0])
+        self.assertIn("--home " + self.home.as_posix(), messages[0])
+
+    def test_codex_shaped_stop_payload(self):
+        payload = {"session_id": "s", "turn_id": "t", "hook_event_name": "Stop", "model": "m",
+                   "transcript_path": None, "stop_hook_active": False,
+                   "last_assistant_message": "All done."}
+        self.assertEqual(self.hook(payload), 2)
+        self.approve()
+        self.verify()
+        self.assertEqual(self.hook(payload), 0)
+
     def test_projects_without_harness_config_are_not_gated(self):
         (self.project / ".syncode" / "harness.json").unlink()
         self.assertEqual(self.hook({}), 0)

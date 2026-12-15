@@ -24,6 +24,20 @@ jobs:
         run: python -m unittest discover -s tests -v
       - name: Dry-run preview
         run: python scripts/sync.py --target both --home scratch-home
+      - name: Harness registry lock
+        run: python scripts/syncode.py harness lock --check
+      - name: Self-hosting — SYNCODE verified by its own harness (isolated home)
+        shell: bash
+        run: |
+          home="$RUNNER_TEMP/syncode-home"
+          python scripts/syncode.py trust --project . --home "$home"
+          # CI acts as the owner here: approve exactly the reviewed command set.
+          digest=$(python scripts/syncode.py trust --project . --home "$home" --format json \
+            | python -c "import json,sys; print(json.load(sys.stdin)['trust']['commandsDigest'])")
+          python scripts/syncode.py trust --project . --home "$home" --approve "$digest"
+          python scripts/syncode.py verify --project . --home "$home"
+          python scripts/syncode.py gate --project . --home "$home"
+          test -z "$(ls -A scratch-home 2>/dev/null)" || { echo "dry-run wrote into scratch-home"; exit 1; }
 
   desktop-windows:
     name: Desktop (Windows, Tauri + embedded Python)

@@ -230,7 +230,7 @@ def cmd_project(args) -> tuple[str, dict]:
     uninstall = action == "uninstall"
     if action in ("plan", "apply", "uninstall"):
         # An explicit --home (isolated testing) is propagated to the hook commands.
-        hook_args = ["--home", str(_home(args))] if args.home is not None else []
+        hook_args = ["--home", _home(args).as_posix()] if args.home is not None else []
         result = project_lifecycle.run(root, agents, hooks=args.hooks, uninstall=uninstall,
                                        apply=(action == "apply" or (uninstall and args.apply)),
                                        hook_args=hook_args)
@@ -291,15 +291,24 @@ def hook_stop(args) -> int:
         result = evidence.gate(_home(args), current)
     except (OSError, ValueError) as error:
         diagnostic(f"SYNCODE gate could not evaluate the project: {error}. Run "
-                   "`syncode verify --project .` and report the result.")
+                   f"`{_verify_command(root, args)}` and report the result.")
         return 2
     if result["verdict"] in ("accepted", "rejected", "incomplete"):
         return 0
     reasons = "; ".join(r for r in result.get("reasons", []) if r)
     diagnostic(f"SYNCODE gate: {result['verdict']} ({reasons}). Before finishing, run "
-               "`syncode verify --project .` (command in your global instructions) and report "
-               "its acceptance state and any failing or unrun checks.")
+               f"`{_verify_command(root, args)}` and report its acceptance state and any "
+               "failing, blocked or unrun checks.")
     return 2
+
+
+def _verify_command(root: Path, args) -> str:
+    """Exact local command (hooks live in machine-local files, so paths are absolute)."""
+    from harness_adapters import quote, syncode_argv
+    argv = syncode_argv() + ["verify", "--project", root.as_posix()]
+    if getattr(args, "home", None) is not None:
+        argv += ["--home", _home(args).as_posix()]
+    return " ".join(quote(token) for token in argv)
 
 
 def hook_guard(args) -> int:

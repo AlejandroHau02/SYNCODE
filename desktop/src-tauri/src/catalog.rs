@@ -16,6 +16,8 @@ const MAX_COMPONENTS: usize = 50;
 const MAX_ENTRIES: usize = 100;
 const MAX_TEXT: usize = 1200;
 const MAX_FOCUS: usize = 10;
+const MAX_HARNESSES: usize = 64;
+const MAX_HARNESS_CHECKS: usize = 30;
 
 #[derive(Deserialize, Serialize, Debug, Clone, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -37,6 +39,28 @@ pub struct Component {
     #[serde(default)]
     pub deliverable: Option<String>,
     pub paths: Paths,
+}
+
+/// Validator of a harness (Harness Foundation, ADR-0011).
+#[derive(Deserialize, Serialize, Debug, Clone, PartialEq)]
+pub struct HarnessCheck {
+    pub id: String,
+    pub severity: String,
+    pub locked: bool,
+}
+
+/// One harness of the active catalog (trusted registry, lock verified by the core).
+#[derive(Deserialize, Serialize, Debug, Clone, PartialEq)]
+pub struct Harness {
+    pub id: String,
+    pub version: String,
+    pub layer: String,
+    pub title: Option<String>,
+    pub description: Option<String>,
+    #[serde(default)]
+    pub skills: Vec<String>,
+    #[serde(default)]
+    pub checks: Vec<HarnessCheck>,
 }
 
 #[derive(Deserialize, Serialize, Debug, Clone, PartialEq)]
@@ -69,6 +93,9 @@ struct Response {
     status: String,
     home: Option<String>,
     components: Vec<Component>,
+    // Additive field (0.5.0): an older core simply reports no harnesses.
+    #[serde(default)]
+    harnesses: Vec<Harness>,
     unmanaged: serde_json::Value,
     #[serde(default)]
     error: Option<serde_json::Value>,
@@ -81,6 +108,7 @@ pub enum CatalogOutcome {
     Catalog {
         home: String,
         components: Vec<Component>,
+        harnesses: Vec<Harness>,
         unmanaged: Unmanaged,
     },
     /// The core reported its own error (e.g. an unreadable home).
@@ -126,6 +154,30 @@ fn short(text: &Option<String>) -> bool {
 
 fn managed_path(path: &str, roots: &[&str]) -> bool {
     is_plain_relative(path) && roots.iter().any(|root| path.starts_with(root))
+}
+
+fn identifier(text: &str, extra: char) -> bool {
+    !text.is_empty()
+        && text.len() <= 64
+        && text
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == extra)
+}
+
+fn valid_harness(harness: &Harness) -> bool {
+    identifier(&harness.id, '-')
+        && !harness.version.is_empty()
+        && harness.version.len() <= 20
+        && harness.version.chars().all(|c| c.is_ascii_digit() || c == '.')
+        && matches!(harness.layer.as_str(), "global" | "domain")
+        && short(&harness.title)
+        && short(&harness.description)
+        && harness.skills.len() <= 10
+        && harness.skills.iter().all(|s| identifier(s, '-'))
+        && harness.checks.len() <= MAX_HARNESS_CHECKS
+        && harness.checks.iter().all(|c| {
+            identifier(&c.id, '.') && matches!(c.severity.as_str(), "required" | "advisory")
+        })
 }
 
 fn valid_folder(folder: &Folder) -> bool {
@@ -205,6 +257,9 @@ pub fn classify(exited: &Exited) -> CatalogOutcome {
             return mismatch("component outside the expected shape");
         }
     }
+    if response.harnesses.len() > MAX_HARNESSES || !response.harnesses.iter().all(valid_harness) {
+        return mismatch("harness outside the expected shape");
+    }
     let unmanaged: Unmanaged = match serde_json::from_value(response.unmanaged) {
         Ok(unmanaged) => unmanaged,
         Err(error) => return mismatch(&format!("unexpected unmanaged listing: {error}")),
@@ -217,6 +272,7 @@ pub fn classify(exited: &Exited) -> CatalogOutcome {
     CatalogOutcome::Catalog {
         home,
         components: response.components,
+        harnesses: response.harnesses,
         unmanaged,
     }
 }
@@ -262,6 +318,11 @@ mod tests {
                  "focus": ["a", "b"], "deliverable": "x", "extra": "tolerated",
                  "paths": {"claude": ".claude/agents/hub-ux-auditor.md", "codex": ".codex/agents/hub-ux-auditor.toml"}}
             ],
+            "harnesses": [
+                {"id": "security", "version": "1.0.0", "layer": "global", "title": "Security",
+                 "description": "d", "skills": ["application-security-audit"],
+                 "checks": [{"id": "security.secrets", "severity": "required", "locked": true}]}
+            ],
             "unmanaged": {"claude": {"skills": folder(), "agents": folder()},
                           "codex": {"skills": folder(), "agents": folder()}},
             "error": null
@@ -277,10 +338,12 @@ mod tests {
         match classify(&exited(0, &body())) {
             CatalogOutcome::Catalog {
                 components,
+                harnesses,
                 unmanaged,
                 ..
             } => {
                 assert_eq!(components.len(), 2);
+                assert_eq!(harnesses[0].checks[0].id, "security.secrets");
                 assert_eq!(
                     unmanaged.claude.skills.entries[0].description.as_deref(),
                     Some("<b>x</b>")
@@ -309,6 +372,10 @@ mod tests {
             ),
             ("/unmanaged/claude", json!(null)),
             ("/components", json!([])),
+            ("/harnesses/0/id", json!("Bad Id")),
+            ("/harnesses/0/layer", json!("project")),
+            ("/harnesses/0/checks/0/severity", json!("optional")),
+            ("/harnesses/0/description", json!("evil\u{202e}txt")),
             (
                 "/unmanaged/claude/skills/entries/0/name",
                 json!("evil\u{202e}txt"),
@@ -345,10 +412,14 @@ mod tests {
         match run(&runtime, &env_with_home(&home)) {
             CatalogOutcome::Catalog {
                 components,
+                harnesses,
                 unmanaged,
                 ..
             } => {
                 assert_eq!(components.len(), 10);
+                assert_eq!(harnesses.len(), 9);
+                assert!(harnesses.iter().any(|h| h.id == "security"
+                    && h.checks.iter().all(|c| c.locked)));
                 assert!(components
                     .iter()
                     .any(|c| c.name == "hub-application-security-auditor"));

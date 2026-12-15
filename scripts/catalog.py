@@ -8,13 +8,16 @@ Reports, from the real sources of this checkout or bundle:
 * ``components``: the five first-party skills (name and description from the
   ``SKILL.md`` frontmatter) and the specialists of ``specialists/catalog.json``
   (description, skill, focus, deliverable), each with its destination path per
-  client relative to home;
+  client relative to home; specialists carry ``legacy: true`` (retired from the
+  active catalog in 0.5.0, ADR-0011);
+* ``harnesses``: the active catalog, the trusted harness registry (id, version,
+  layer, title, description, skills and validators), after verifying its lock;
 * ``unmanaged``: names of other entries found in the clients' skill and agent
   folders that SYNCODE does not manage, with a short description when the
   entry declares one.
 
 Installed status per client is Doctor's job; this command does not repeat it.
-No writes, no network, no subprocess. Links and junctions are never followed;
+No writes, no network, no subprocess calls. Links and junctions are never followed;
 file reads are size-capped and text is sanitized before it is reported.
 """
 from __future__ import annotations
@@ -26,6 +29,8 @@ import re
 import stat
 import unicodedata
 
+from harness_checks import BUILTIN_NAMES
+from harness_registry import HARNESS_DIR, load_registry
 from cli_contract import (
     ArgumentContractError, ContractArgumentParser, diagnostic, emit_json, envelope,
     error_object, resolve_home, wants_json,
@@ -100,10 +105,24 @@ def components() -> list[dict]:
             "skill": entry["skill"],
             "focus": [clean(str(item), 600) for item in entry["focus"]],
             "deliverable": clean(str(entry["deliverable"]), 600),
+            # Retired from the active catalog in 0.5.0 (ADR-0011); kept so that
+            # existing installations can be reviewed and removed.
+            "legacy": True,
             "paths": {client: f"{dirs['agents']}/{name}{AGENT_SUFFIX[client]}"
                       for client, dirs in CLIENT_DIRS.items()},
         })
     return items
+
+
+def harnesses() -> list[dict]:
+    """Active catalog: the trusted harness registry (integrity lock verified)."""
+    registry = load_registry(HARNESS_DIR, BUILTIN_NAMES)
+    ordered = sorted(registry.harnesses.values(), key=lambda h: (h.layer != "global", h.id))
+    return [{
+        "id": h.id, "version": h.version, "layer": h.layer, "title": clean(h.title, 80),
+        "description": clean(h.description, 400), "skills": list(h.skills),
+        "checks": [{"id": c.id, "severity": c.severity, "locked": c.locked} for c in h.checks],
+    } for h in ordered]
 
 
 def _describe_skill_dir(path: Path) -> str | None:
@@ -185,14 +204,15 @@ def main(argv: list[str] | None = None) -> int:
         json_mode = args.format == "json"
         home = resolve_home(args.home)
         items = components()
-        report = envelope("ok", home=str(home), components=items,
+        report = envelope("ok", home=str(home), components=items, harnesses=harnesses(),
                           unmanaged=unmanaged(home, items), error=None)
     except (OSError, UnicodeError, ValueError, ArgumentContractError) as error:
         if not json_mode:
             diagnostic(f"ERROR: {error}")
             return 1
         emit_json(envelope("error", home=None if home is None else str(home),
-                           components=[], unmanaged={}, error=error_object(error)))
+                           components=[], harnesses=[], unmanaged={},
+                           error=error_object(error)))
         return 1
     if json_mode:
         emit_json(report)
